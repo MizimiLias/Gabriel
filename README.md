@@ -40,7 +40,7 @@ Send a JSON chat request:
 ```bash
 curl -X POST http://127.0.0.1:8086/api/chat \
   -H 'Content-Type: application/json' \
-  -d '{"session_id":"3fa85f64-5717-4562-b3fc-2c963f66afa6","parts":[{"type":"text","text":"My name is Ada."}]}'
+  -d '{"session_id":"3fa85f64-5717-4562-b3fc-2c963f66afa6","contents":[{"type":"text","text":"My name is Ada."}]}'
 ```
 
 Send a follow-up using the same `session_id` to use persisted conversation
@@ -50,7 +50,7 @@ memory. Stream a response with:
 curl -N -X POST http://127.0.0.1:8086/api/chat/stream \
   -H 'Content-Type: application/json' \
   -H 'Accept: text/event-stream' \
-  -d '{"session_id":"3fa85f64-5717-4562-b3fc-2c963f66afa6","parts":[{"type":"text","text":"What is my name?"}]}'
+  -d '{"session_id":"3fa85f64-5717-4562-b3fc-2c963f66afa6","contents":[{"type":"text","text":"What is my name?"}]}'
 ```
 
 Chat messages are content-part arrays. Web callers may send text and HTTP(S)
@@ -59,7 +59,7 @@ image URLs in the same turn:
 ```json
 {
   "session_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
-  "parts": [
+  "contents": [
     {"type": "text", "text": "Describe this image."},
     {
       "type": "image_url",
@@ -180,7 +180,7 @@ A web session binds a persona on its first message:
 ```bash
 curl -X POST http://127.0.0.1:8086/api/chat \
   -H 'Content-Type: application/json' \
-  -d '{"session_id":"3fa85f64-5717-4562-b3fc-2c963f66afa6","parts":[{"type":"text","text":"Hello"}],"persona_id":"<persona-id>"}'
+  -d '{"session_id":"3fa85f64-5717-4562-b3fc-2c963f66afa6","contents":[{"type":"text","text":"Hello"}],"persona_id":"<persona-id>"}'
 ```
 
 There is no API for switching a persona mid-session. Update the database
@@ -269,8 +269,65 @@ MCP_ALLOWED_TOOLS=
 
 `MCP_ALLOWED_TOOLS` is an optional comma-separated allowlist of tool names
 (server-prefixed names such as `weather_get_weather` also match); empty exposes
-every discovered tool. Invalid configuration fails startup, while an unreachable
-server only logs a warning and Gabriel keeps running without tools.
+every discovered tool. Invalid configuration fails startup. A server that cannot
+be reached during discovery is skipped with a warning while the remaining
+servers still load — check `mcp_tools_loaded` to confirm each one is present.
+
+### Recommended servers
+
+A small set that covers most chat use cases without flooding the model context:
+
+| Server | Purpose | Credentials |
+| --- | --- | --- |
+| `weather` | AMap weather for Chinese cities | `AMAP_API_KEY` |
+| `tavily` | Web search through Tavily's remote MCP server | Tavily API key (`?tavilyApiKey=`) |
+| `fetch` | Read the full text of a URL returned by search | none (`uvx mcp-server-fetch`) |
+| `github` | Read-only repository, issue, and PR lookup | GitHub PAT |
+
+Copy the matching blocks from `mcp.example.json` into `mcp.json` and replace the
+placeholders. `fetch` requires `uv`/`uvx` on `PATH` and respects `robots.txt` by
+default. The GitHub remote server is narrowed server-side with
+`X-MCP-Readonly: true` and `X-MCP-Toolsets`; use a fine-grained, read-only token
+scoped to the repositories you need.
+
+If Tavily's remote endpoint is unreachable, the official stdio server works too:
+
+```json
+{
+  "tavily": {
+    "command": "npx",
+    "args": ["-y", "tavily-mcp@latest"],
+    "env": { "TAVILY_API_KEY": "..." }
+  }
+}
+```
+
+Discovered tools are prefixed with the server name (`tavily_tavily_search`,
+`fetch_fetch`, `github_search_repositories`), and `MCP_ALLOWED_TOOLS` matches
+either the full name or the `_<name>` suffix. The allowlist is global: once set,
+every tool you want to keep — from every server — must be listed. Start with it
+empty, check `tool_names` in the `mcp_tools_loaded` log line, then trim if the
+count is high. GitHub alone can expose dozens of tools, and every schema is sent
+with each request.
+
+Discovery skips a server that cannot be reached and keeps the rest, but the
+skipped server's tools are silently absent until the next restart. Only register
+servers whose credentials you have actually filled in, and confirm the expected
+`tool_names` in the startup log.
+
+`timeout` is in milliseconds because `mcp.json` is passed to FastMCP verbatim;
+`30000` means 30 seconds. Omitting it uses the client default.
+
+### Server tools and the Responses API
+
+Chat Completions has no model-side "server tools". Hosted tools such as
+`web_search`, `file_search`, `code_interpreter`, and remote MCP (`type: "mcp"`)
+belong to the Responses API. The configured DeepSeek endpoint implements Chat
+Completions only, so web search has to be a normal MCP server driven by
+Gabriel's client-side `create_agent` loop. If you later move to a provider that
+supports the Responses API, `ChatOpenAI(use_responses_api=True)` plus a hosted
+`web_search` tool becomes an option — but that is a separate change and not
+required for the setup above.
 
 Tool activity stays in the conversation as memory: the intermediate assistant
 message with `tool_call` parts and the matching `role="tool"` results are

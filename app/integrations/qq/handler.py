@@ -187,7 +187,7 @@ class QQMessageHandler:
                         sender_name=sender_name,
                         sender_id=sender_id,
                     )
-                reply_text = plain_text_from_parts(reply.message.parts)
+                reply_text = plain_text_from_parts(reply.message.contents)
                 for sequence, part in enumerate(
                     split_qq_reply(reply_text, _REPLY_LIMITS[message.source]),
                     start=1,

@@ -4,6 +4,25 @@
       "command": "node",
       "args": ["/home/cacc/Repositories/weather-mcp-server/dist/index.js"],
       "env": { "AMAP_API_KEY": "replace-me" }
+    },
+    "tavily": {
+      "url": "https://mcp.tavily.com/mcp/?tavilyApiKey=replace-me",
+      "transport": "http",
+      "timeout": 30000
+    },
+    "fetch": {
+      "command": "uvx",
+      "args": ["mcp-server-fetch"]
+    },
+    "github": {
+      "url": "https://api.githubcopilot.com/mcp/",
+      "transport": "http",
+      "headers": {
+        "Authorization": "Bearer replace-me",
+        "X-MCP-Readonly": "true",
+        "X-MCP-Toolsets": "repos,issues,pull_requests"
+      },
+      "timeout": 30000
     }
   }
 }

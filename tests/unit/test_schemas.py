@@ -14,27 +14,27 @@ def test_valid_chat_request() -> None:
 
     request = ChatRequest(
         session_id=session_id,
-        parts=[{"type": "text", "text": "  hello  "}],
+        contents=[{"type": "text", "text": "  hello  "}],
     )
 
     assert request.session_id == session_id
-    assert request.parts[0].type == "text"
-    assert request.parts[0].text == "hello"
+    assert request.contents[0].type == "text"
+    assert request.contents[0].text == "hello"
 
 
 @pytest.mark.parametrize(
-    "parts",
+    "contents",
     [
         [],
         [{"type": "text", "text": ""}],
         [{"type": "text", "text": "   "}],
         [{"type": "text", "text": "x" * 32_001}],
     ],
-    ids=["empty-parts", "empty-text", "whitespace", "too-long"],
+    ids=["empty-contents", "empty-text", "whitespace", "too-long"],
 )
-def test_invalid_parts_are_rejected(parts: list[object]) -> None:
+def test_invalid_parts_are_rejected(contents: list[object]) -> None:
     with pytest.raises(ValidationError):
-        ChatRequest(session_id=uuid4(), parts=parts)
+        ChatRequest(session_id=uuid4(), contents=contents)
 
 
 def test_extra_fields_are_rejected() -> None:
@@ -42,7 +42,7 @@ def test_extra_fields_are_rejected() -> None:
         ChatRequest.model_validate(
             {
                 "session_id": str(uuid4()),
-                "parts": [{"type": "text", "text": "hello"}],
+                "contents": [{"type": "text", "text": "hello"}],
                 "unexpected": True,
             }
         )
@@ -53,7 +53,7 @@ def test_chat_request_accepts_persona_id() -> None:
 
     request = ChatRequest(
         session_id=uuid4(),
-        parts=[{"type": "text", "text": "hello"}],
+        contents=[{"type": "text", "text": "hello"}],
         persona_id=persona_id,
     )
 
@@ -63,7 +63,7 @@ def test_chat_request_accepts_persona_id() -> None:
 def test_chat_request_accepts_text_and_image_parts() -> None:
     request = ChatRequest(
         session_id=uuid4(),
-        parts=[
+        contents=[
             {"type": "text", "text": "describe this"},
             {
                 "type": "image_url",
@@ -72,13 +72,13 @@ def test_chat_request_accepts_text_and_image_parts() -> None:
         ],
     )
 
-    assert [part.type for part in request.parts] == ["text", "image_url"]
+    assert [part.type for part in request.contents] == ["text", "image_url"]
 
 
 def test_chat_request_accepts_image_only_message() -> None:
     request = ChatRequest(
         session_id=uuid4(),
-        parts=[
+        contents=[
             {
                 "type": "image_url",
                 "image_url": {"url": "https://example.com/image.png"},
@@ -86,14 +86,14 @@ def test_chat_request_accepts_image_only_message() -> None:
         ],
     )
 
-    assert request.parts[0].type == "image_url"
+    assert request.contents[0].type == "image_url"
 
 
 def test_chat_request_rejects_invalid_image_url() -> None:
     with pytest.raises(ValidationError):
         ChatRequest(
             session_id=uuid4(),
-            parts=[
+            contents=[
                 {
                     "type": "image_url",
                     "image_url": {"url": "file:///tmp/image.png"},
@@ -106,7 +106,7 @@ def test_chat_request_rejects_unknown_part_type() -> None:
     with pytest.raises(ValidationError):
         ChatRequest(
             session_id=uuid4(),
-            parts=[{"type": "audio_url", "audio_url": {"url": "https://example.com/a.wav"}}],
+            contents=[{"type": "audio_url", "audio_url": {"url": "https://example.com/a.wav"}}],
         )
 
 
@@ -114,7 +114,7 @@ def test_chat_request_rejects_excessive_total_text() -> None:
     with pytest.raises(ValidationError):
         ChatRequest(
             session_id=uuid4(),
-            parts=[
+            contents=[
                 {"type": "text", "text": "x" * 20_000},
                 {"type": "text", "text": "y" * 20_000},
             ],

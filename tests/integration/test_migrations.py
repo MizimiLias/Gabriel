@@ -60,7 +60,7 @@ def test_migrations_create_expected_tables() -> None:
     persona_id_nullable = asyncio.run(_inspect_persona_id_nullable(TEST_DATABASE_URL))
     assert persona_id_nullable is True
     chat_message_columns = asyncio.run(_inspect_chat_message_columns(TEST_DATABASE_URL))
-    assert isinstance(chat_message_columns["parts"], JSONB)
+    assert isinstance(chat_message_columns["contents"], JSONB)
     assert "content" not in chat_message_columns
     assert asyncio.run(_count_personas(TEST_DATABASE_URL)) == 0
 

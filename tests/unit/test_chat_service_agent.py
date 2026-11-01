@@ -89,9 +89,9 @@ async def test_send_message_persists_tool_trace_and_final_answer() -> None:
 
     stored = repository.messages[session_id]
     assert [message.role for message in stored] == ["user", "assistant", "tool", "assistant"]
-    assert stored[1].parts == [_TOOL_PARTS]
-    assert stored[2].parts == [_TOOL_RESULT_PARTS]
-    assert stored[3].parts == [{"type": "text", "text": "北京晴, 20 度。"}]
+    assert stored[1].contents == [_TOOL_PARTS]
+    assert stored[2].contents == [_TOOL_RESULT_PARTS]
+    assert stored[3].contents == [{"type": "text", "text": "北京晴, 20 度。"}]
     assert reply.message is stored[3]
     assert model.title_calls == 1
 
@@ -137,28 +137,28 @@ async def test_leading_partial_turn_is_trimmed_before_replay() -> None:
             id=uuid4(),
             session_id=session_id,
             role="assistant",
-            parts=[_TOOL_PARTS],
+            contents=[_TOOL_PARTS],
             created_at=now,
         ),
         ChatMessage(
             id=uuid4(),
             session_id=session_id,
             role="tool",
-            parts=[_TOOL_RESULT_PARTS],
+            contents=[_TOOL_RESULT_PARTS],
             created_at=now,
         ),
         ChatMessage(
             id=uuid4(),
             session_id=session_id,
             role="user",
-            parts=text_parts("上一轮"),
+            contents=text_parts("上一轮"),
             created_at=now,
         ),
         ChatMessage(
             id=uuid4(),
             session_id=session_id,
             role="assistant",
-            parts=text_parts("上一轮回答"),
+            contents=text_parts("上一轮回答"),
             created_at=now,
         ),
     ]
@@ -211,16 +211,16 @@ async def test_stream_message_emits_tool_events_and_persists_trace() -> None:
     assert repository.saved_traces[0] == [
         StoredMessageDraft(
             role="assistant",
-            parts=[
+            contents=[
                 {"type": "text", "text": "查一下"},
                 _TOOL_PARTS,
             ],
         ),
-        StoredMessageDraft(role="tool", parts=[_TOOL_RESULT_PARTS]),
+        StoredMessageDraft(role="tool", contents=[_TOOL_RESULT_PARTS]),
     ]
     stored = repository.messages[session_id]
     assert [message.role for message in stored] == ["user", "assistant", "tool", "assistant"]
-    assert stored[-1].parts == [{"type": "text", "text": "北京晴。"}]
+    assert stored[-1].contents == [{"type": "text", "text": "北京晴。"}]
 
 
 async def test_agent_failure_is_reported_as_upstream_error() -> None:

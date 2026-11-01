@@ -35,7 +35,7 @@ async def test_json_upstream_failure_returns_502(failing_client: AsyncClient) ->
         "/api/chat",
         json={
             "session_id": str(uuid4()),
-            "parts": [{"type": "text", "text": "hello"}],
+            "contents": [{"type": "text", "text": "hello"}],
         },
     )
 
@@ -48,7 +48,7 @@ async def test_stream_upstream_failure_emits_error_event(failing_client: AsyncCl
         "/api/chat/stream",
         json={
             "session_id": str(uuid4()),
-            "parts": [{"type": "text", "text": "hello"}],
+            "contents": [{"type": "text", "text": "hello"}],
         },
     )
 

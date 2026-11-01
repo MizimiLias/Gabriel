@@ -211,7 +211,7 @@ class FakeChatRepository:
                     created_at=messages[0].created_at,
                     updated_at=last_message.created_at,
                     message_count=len(messages),
-                    last_message_preview=preview_text_from_parts(last_message.parts)[:160],
+                    last_message_preview=preview_text_from_parts(last_message.contents)[:160],
                     persona_id=persona_id,
                     persona_name=(
                         self.persona_names.get(persona_id) if persona_id is not None else None
@@ -224,8 +224,8 @@ class FakeChatRepository:
         self,
         *,
         session_id: UUID,
-        user_parts: list[dict[str, Any]],
-        assistant_parts: list[dict[str, Any]],
+        user_contents: list[dict[str, Any]],
+        assistant_contents: list[dict[str, Any]],
         assistant_message_id: UUID,
         trace_messages: Sequence[StoredMessageDraft] = (),
         title: str | None = None,
@@ -238,7 +238,7 @@ class FakeChatRepository:
             id=uuid4(),
             session_id=session_id,
             role="user",
-            parts=user_parts,
+            contents=user_contents,
             created_at=now,
         )
         trace_messages = list(trace_messages)
@@ -247,7 +247,7 @@ class FakeChatRepository:
                 id=uuid4(),
                 session_id=session_id,
                 role=draft.role,
-                parts=draft.parts,
+                contents=draft.contents,
                 created_at=now,
             )
             for draft in trace_messages
@@ -256,7 +256,7 @@ class FakeChatRepository:
             id=assistant_message_id,
             session_id=session_id,
             role="assistant",
-            parts=assistant_parts,
+            contents=assistant_contents,
             created_at=now,
         )
         self.messages.setdefault(session_id, []).extend(
@@ -266,7 +266,7 @@ class FakeChatRepository:
         self.sources.setdefault(session_id, source)
         self.external_keys.setdefault(session_id, external_key)
         self.persona_ids.setdefault(session_id, persona_id)
-        self.saved_exchanges.append((session_id, user_parts, assistant_parts))
+        self.saved_exchanges.append((session_id, user_contents, assistant_contents))
         self.saved_traces.append(trace_messages)
         return assistant_message
 

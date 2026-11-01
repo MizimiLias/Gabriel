@@ -85,7 +85,7 @@ async def test_system_reminder_is_appended_and_persisted() -> None:
     assert "(Asia/Shanghai), Weekday: " in reminder
     assert reminder.endswith("</system_reminder>")
     assert "Sender:" not in reminder
-    assert repository.messages[session_id][0].parts == stored_parts
+    assert repository.messages[session_id][0].contents == stored_parts
 
 
 async def test_sender_identity_is_embedded_in_reminder() -> None:
@@ -107,7 +107,7 @@ async def test_sender_identity_is_embedded_in_reminder() -> None:
     assert plain_text_from_parts(stored_parts) == "hello"
     reminder = str(stored_parts[-1]["text"])
     assert "Sender: Alice (openid: member-1)" in reminder
-    assert repository.messages[session_id][0].parts == stored_parts
+    assert repository.messages[session_id][0].contents == stored_parts
 
     human_message = model.calls[0][-1]
     assert isinstance(human_message.content, list)
@@ -399,8 +399,8 @@ async def test_qq_session_with_database_persona_is_injected() -> None:
 
     await repository.save_exchange(
         session_id=session_id,
-        user_parts=[{"type": "text", "text": "earlier"}],
-        assistant_parts=[{"type": "text", "text": "answer"}],
+        user_contents=[{"type": "text", "text": "earlier"}],
+        assistant_contents=[{"type": "text", "text": "answer"}],
         assistant_message_id=uuid4(),
         source=SessionSource.QQ_GROUP,
         external_key="app:group",

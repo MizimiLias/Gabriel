@@ -47,7 +47,7 @@ class StoredMessageDraft:
     """One intermediate agent message persisted inside a turn."""
 
     role: Literal["assistant", "tool"]
-    parts: list[dict[str, Any]]
+    contents: list[dict[str, Any]]
 
 
 class ChatRepository:
@@ -133,8 +133,8 @@ class ChatRepository:
             .correlate(ChatSession)
             .scalar_subquery()
         )
-        latest_parts = (
-            select(ChatMessage.parts)
+        latest_contents = (
+            select(ChatMessage.contents)
             .where(ChatMessage.session_id == ChatSession.session_id)
             .order_by(ChatMessage.sequence.desc())
             .limit(1)
@@ -151,7 +151,7 @@ class ChatRepository:
                 ChatSession.created_at,
                 ChatSession.updated_at,
                 message_count.label("message_count"),
-                latest_parts.label("latest_parts"),
+                latest_contents.label("latest_contents"),
             )
             .outerjoin(Persona, Persona.persona_id == ChatSession.persona_id)
             .where(ChatSession.source == source.value)
@@ -167,7 +167,7 @@ class ChatRepository:
                 updated_at=row.updated_at,
                 message_count=row.message_count,
                 last_message_preview=preview_text_from_parts(
-                    cast(list[dict[str, Any]], row.latest_parts or [])
+                    cast(list[dict[str, Any]], row.latest_contents or [])
                 )[:160],
                 persona_id=row.persona_id,
                 persona_name=row.persona_name,
@@ -179,8 +179,8 @@ class ChatRepository:
         self,
         *,
         session_id: UUID,
-        user_parts: list[dict[str, Any]],
-        assistant_parts: list[dict[str, Any]],
+        user_contents: list[dict[str, Any]],
+        assistant_contents: list[dict[str, Any]],
         assistant_message_id: UUID,
         trace_messages: Sequence[StoredMessageDraft] = (),
         title: str | None = None,
@@ -211,14 +211,14 @@ class ChatRepository:
         user_message = ChatMessage(
             session_id=session_id,
             role="user",
-            parts=user_parts,
+            contents=user_contents,
             created_at=now,
         )
         trace_rows = [
             ChatMessage(
                 session_id=session_id,
                 role=draft.role,
-                parts=draft.parts,
+                contents=draft.contents,
                 created_at=now,
             )
             for draft in trace_messages
@@ -227,7 +227,7 @@ class ChatRepository:
             id=assistant_message_id,
             session_id=session_id,
             role="assistant",
-            parts=assistant_parts,
+            contents=assistant_contents,
             created_at=now,
         )
 

@@ -27,8 +27,8 @@ class ChatMessage(Base):
     __table_args__ = (
         CheckConstraint("role IN ('user', 'assistant', 'tool')", name="valid_role"),
         CheckConstraint(
-            "jsonb_typeof(parts) = 'array' AND jsonb_array_length(parts) > 0",
-            name="parts_array",
+            "jsonb_typeof(contents) = 'array' AND jsonb_array_length(contents) > 0",
+            name="contents_array",
         ),
         Index("ix_chat_messages_session_sequence", "session_id", "sequence"),
     )
@@ -43,7 +43,7 @@ class ChatMessage(Base):
 
     role: Mapped[str] = mapped_column(String(16), nullable=False)
 
-    parts: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
+    contents: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)

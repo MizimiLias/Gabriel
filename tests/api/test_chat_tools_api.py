@@ -81,7 +81,7 @@ async def test_history_exposes_tool_trace(
 
     response = await client.post(
         "/api/chat",
-        json={"session_id": session_id, "parts": _text_parts("北京天气?")},
+        json={"session_id": session_id, "contents": _text_parts("北京天气?")},
     )
     assert response.status_code == 200
 
@@ -90,9 +90,9 @@ async def test_history_exposes_tool_trace(
     assert history.status_code == 200
     messages = history.json()["messages"]
     assert [message["role"] for message in messages] == ["user", "assistant", "tool", "assistant"]
-    assert messages[1]["parts"] == [_TOOL_PARTS]
-    assert messages[2]["parts"] == [_TOOL_RESULT_PARTS]
-    assert messages[3]["parts"] == [{"type": "text", "text": "北京晴, 20 度。"}]
+    assert messages[1]["contents"] == [_TOOL_PARTS]
+    assert messages[2]["contents"] == [_TOOL_RESULT_PARTS]
+    assert messages[3]["contents"] == [{"type": "text", "text": "北京晴, 20 度。"}]
 
 
 async def test_stream_emits_tool_events(
@@ -113,7 +113,7 @@ async def test_stream_emits_tool_events(
 
     response = await client.post(
         "/api/chat/stream",
-        json={"session_id": str(uuid4()), "parts": _text_parts("北京天气?")},
+        json={"session_id": str(uuid4()), "contents": _text_parts("北京天气?")},
     )
 
     assert response.status_code == 200
@@ -137,7 +137,7 @@ async def test_request_rejects_client_supplied_tool_parts(
         "/api/chat",
         json={
             "session_id": str(uuid4()),
-            "parts": [{"type": "tool_call", "id": "call-1", "name": "get_weather", "args": {}}],
+            "contents": [{"type": "tool_call", "id": "call-1", "name": "get_weather", "args": {}}],
         },
     )
 

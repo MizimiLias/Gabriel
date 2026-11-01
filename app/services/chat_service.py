@@ -139,13 +139,13 @@ def _fallback_title(message: str) -> str:
 def _has_tool_calls(stored: ChatMessage) -> bool:
     """Return whether a stored assistant message requested tools."""
 
-    return any(isinstance(part, ToolCallPart) for part in parse_stored_parts(stored.parts))
+    return any(isinstance(part, ToolCallPart) for part in parse_stored_parts(stored.contents))
 
 
 def _message_from_stored(stored: ChatMessage) -> BaseMessage:
     """Rebuild one LangChain message from its persisted content parts."""
 
-    parts = parse_stored_parts(stored.parts)
+    parts = parse_stored_parts(stored.contents)
     if stored.role == "tool":
         result = next((part for part in parts if isinstance(part, ToolResultPart)), None)
         if result is None:
@@ -175,11 +175,11 @@ def _trace_drafts(messages: list[AIMessage | ToolMessage]) -> list[StoredMessage
     drafts = [
         StoredMessageDraft(
             role="tool" if isinstance(message, ToolMessage) else "assistant",
-            parts=dump_content_parts(parts_from_trace_message(message)),
+            contents=dump_content_parts(parts_from_trace_message(message)),
         )
         for message in messages
     ]
-    return [draft for draft in drafts if draft.parts]
+    return [draft for draft in drafts if draft.contents]
 
 
 def _tool_call_draft(text: str, calls: tuple[ToolCall, ...]) -> StoredMessageDraft:
@@ -188,7 +188,7 @@ def _tool_call_draft(text: str, calls: tuple[ToolCall, ...]) -> StoredMessageDra
     message = AIMessage(content=text, tool_calls=list(calls))
     return StoredMessageDraft(
         role="assistant",
-        parts=dump_content_parts(parts_from_trace_message(message)),
+        contents=dump_content_parts(parts_from_trace_message(message)),
     )
 
 
@@ -197,7 +197,7 @@ def _tool_result_draft(event: AgentToolResult) -> StoredMessageDraft:
 
     return StoredMessageDraft(
         role="tool",
-        parts=dump_content_parts(
+        contents=dump_content_parts(
             [
                 ToolResultPart(
                     tool_call_id=event.tool_call_id,
@@ -284,8 +284,8 @@ class ChatService:
             )
             stored_message = await self._repository.save_exchange(
                 session_id=session_id,
-                user_parts=dump_content_parts(user_parts),
-                assistant_parts=dump_content_parts(assistant_text_parts(response)),
+                user_contents=dump_content_parts(user_parts),
+                assistant_contents=dump_content_parts(assistant_text_parts(response)),
                 assistant_message_id=uuid4(),
                 trace_messages=trace,
                 title=title,
@@ -385,8 +385,8 @@ class ChatService:
             )
             stored_message = await self._repository.save_exchange(
                 session_id=session_id,
-                user_parts=dump_content_parts(user_parts),
-                assistant_parts=dump_content_parts(assistant_text_parts(content)),
+                user_contents=dump_content_parts(user_parts),
+                assistant_contents=dump_content_parts(assistant_text_parts(content)),
                 assistant_message_id=assistant_message_id,
                 trace_messages=trace,
                 title=title,

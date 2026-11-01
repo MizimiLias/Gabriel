@@ -58,10 +58,10 @@ async def test_json_chat_history_and_delete(api_client: AsyncClient) -> None:
 
     response = await api_client.post(
         "/api/chat",
-        json={"session_id": session_id, "parts": _text_parts("Remember this")},
+        json={"session_id": session_id, "contents": _text_parts("Remember this")},
     )
     assert response.status_code == 200
-    assert response.json()["message"]["parts"] == _text_parts("Stored answer")
+    assert response.json()["message"]["contents"] == _text_parts("Stored answer")
     assert response.json()["title"] == "Remembering details"
     assert response.headers["X-Request-ID"]
 
@@ -75,11 +75,11 @@ async def test_json_chat_history_and_delete(api_client: AsyncClient) -> None:
     assert history.status_code == 200
     assert history.json()["title"] == "Remembering details"
     assert [message["role"] for message in history.json()["messages"]] == ["user", "assistant"]
-    assert history.json()["messages"][0]["parts"][0] == {
+    assert history.json()["messages"][0]["contents"][0] == {
         "type": "text",
         "text": "Remember this",
     }
-    assert history.json()["messages"][0]["parts"][-1]["text"].startswith(
+    assert history.json()["messages"][0]["contents"][-1]["text"].startswith(
         "<system_reminder>Current datetime: "
     )
 
@@ -108,7 +108,7 @@ async def test_validation_problem_detail(api_client: AsyncClient) -> None:
         "/api/chat",
         json={
             "session_id": str(uuid4()),
-            "parts": _text_parts("hello"),
+            "contents": _text_parts("hello"),
             "extra": True,
         },
     )
@@ -141,19 +141,19 @@ async def test_json_chat_accepts_text_and_image_parts(
         "/api/chat",
         json={
             "session_id": str(session_id),
-            "parts": [*_text_parts("Describe this"), image_part],
+            "contents": [*_text_parts("Describe this"), image_part],
         },
     )
 
     assert response.status_code == 200
-    assert repository.messages[session_id][0].parts[1] == image_part
+    assert repository.messages[session_id][0].contents[1] == image_part
     assert repository.saved_exchanges[0][1][1] == image_part
 
 
 async def test_stream_event_order(api_client: AsyncClient) -> None:
     response = await api_client.post(
         "/api/chat/stream",
-        json={"session_id": str(uuid4()), "parts": _text_parts("Stream this")},
+        json={"session_id": str(uuid4()), "contents": _text_parts("Stream this")},
     )
 
     assert response.status_code == 200
@@ -179,14 +179,14 @@ async def test_session_list_hides_qq_sessions_by_default(
     qq_session_id = uuid4()
     await repository.save_exchange(
         session_id=web_session_id,
-        user_parts=_text_parts("web"),
-        assistant_parts=_text_parts("answer"),
+        user_contents=_text_parts("web"),
+        assistant_contents=_text_parts("answer"),
         assistant_message_id=uuid4(),
     )
     await repository.save_exchange(
         session_id=qq_session_id,
-        user_parts=_text_parts("qq"),
-        assistant_parts=_text_parts("answer"),
+        user_contents=_text_parts("qq"),
+        assistant_contents=_text_parts("answer"),
         assistant_message_id=uuid4(),
         source=SessionSource.QQ_GROUP,
         external_key="app:group",
@@ -219,7 +219,7 @@ async def test_chat_persona_id_is_persisted_and_listed(
         "/api/chat",
         json={
             "session_id": str(session_id),
-            "parts": _text_parts("hello"),
+            "contents": _text_parts("hello"),
             "persona_id": str(persona.persona_id),
         },
     )
@@ -238,7 +238,7 @@ async def test_stream_unknown_persona_emits_error_event(api_client: AsyncClient)
         "/api/chat/stream",
         json={
             "session_id": str(uuid4()),
-            "parts": _text_parts("hello"),
+            "contents": _text_parts("hello"),
             "persona_id": str(uuid4()),
         },
     )
