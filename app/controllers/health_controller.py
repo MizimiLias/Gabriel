@@ -11,7 +11,7 @@ from app.configs.dependencies import get_db
 from app.exceptions.chat import DatabaseUnavailableError
 from app.schemas.chat import HealthResponse
 
-router = APIRouter(prefix="/health", tags=["health"])
+router = APIRouter(prefix="/api/health", tags=["health"])
 
 
 @router.get("/live", response_model=HealthResponse)

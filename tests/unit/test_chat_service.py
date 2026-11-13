@@ -15,7 +15,7 @@ from app.repositories.persona_repository import (
     PersonaRecord,
     PersonaRepository,
 )
-from app.schemas.content import ImageURL, ImageURLPart, plain_text_from_parts
+from app.schemas.content import ImageURL, ImageURLPart, TextPart, plain_text_from_parts
 from app.services.chat_service import ChatService, StreamDone, StreamStart, StreamToken
 from tests.support import (
     FakeChatModel,
@@ -69,7 +69,9 @@ async def test_second_turn_receives_persisted_history() -> None:
     ]
 
 
-async def test_system_reminder_is_appended_and_persisted() -> None:
+async def test_contents_are_persisted_verbatim() -> None:
+    """The service no longer assembles reminders; it stores exactly what it receives."""
+
     repository = FakeChatRepository()
     model = FakeChatModel()
     service = build_service(repository=repository, model=model)
@@ -78,80 +80,54 @@ async def test_system_reminder_is_appended_and_persisted() -> None:
     await service.send_message(session_id, text_parts("hello"))
 
     stored_parts = repository.saved_exchanges[0][1]
-    assert len(stored_parts) == 2
-    assert stored_parts[0] == {"type": "text", "text": "hello"}
-    reminder = str(stored_parts[1]["text"])
-    assert reminder.startswith("<system_reminder>Current datetime: ")
-    assert "(Asia/Shanghai), Weekday: " in reminder
-    assert reminder.endswith("</system_reminder>")
-    assert "Sender:" not in reminder
-    assert repository.messages[session_id][0].contents == stored_parts
-
-
-async def test_sender_identity_is_embedded_in_reminder() -> None:
-    repository = FakeChatRepository()
-    model = FakeChatModel()
-    service = build_service(repository=repository, model=model)
-    session_id = uuid4()
-
-    await service.send_message(
-        session_id,
-        text_parts("hello"),
-        source=SessionSource.QQ_GROUP,
-        sender_name="Alice",
-        sender_id="member-1",
-    )
-
-    stored_parts = repository.saved_exchanges[0][1]
-    assert stored_parts[0] == {"type": "text", "text": "hello"}
-    assert plain_text_from_parts(stored_parts) == "hello"
-    reminder = str(stored_parts[-1]["text"])
-    assert "Sender: Alice (openid: member-1)" in reminder
+    assert stored_parts == [{"type": "text", "text": "hello"}]
     assert repository.messages[session_id][0].contents == stored_parts
 
     human_message = model.calls[0][-1]
-    assert isinstance(human_message.content, list)
-    assert "Sender: Alice (openid: member-1)" in human_message.content[-1]["text"]
+    assert human_message.content == [{"type": "text", "text": "hello"}]
 
 
-async def test_stream_sender_identity_is_embedded_in_reminder() -> None:
+async def test_caller_enriched_contents_reach_model_and_storage() -> None:
+    """An adapter-assembled reminder is passed through untouched."""
+
     repository = FakeChatRepository()
     model = FakeChatModel()
     service = build_service(repository=repository, model=model)
     session_id = uuid4()
+    reminder = TextPart(text="<system_reminder>Sender: Alice (openid: member-1)</system_reminder>")
+    enriched = [*text_parts("hello"), reminder]
+
+    await service.send_message(session_id, enriched, source=SessionSource.QQ_GROUP)
+
+    stored_parts = repository.saved_exchanges[0][1]
+    assert len(stored_parts) == 2
+    assert stored_parts[0] == {"type": "text", "text": "hello"}
+    assert stored_parts[1] == reminder.model_dump(mode="json")
+    assert plain_text_from_parts(stored_parts) == "hello"
+
+    human_message = model.calls[0][-1]
+    assert isinstance(human_message.content, list)
+    assert human_message.content[-1]["text"] == reminder.text
+
+
+async def test_stream_persists_caller_enriched_contents_verbatim() -> None:
+    repository = FakeChatRepository()
+    model = FakeChatModel()
+    service = build_service(repository=repository, model=model)
+    session_id = uuid4()
+    reminder = TextPart(text="<system_reminder>Current datetime: test</system_reminder>")
+    enriched = [*text_parts("hello"), reminder]
 
     _ = [
         event
         async for event in service.stream_message(
-            session_id,
-            text_parts("hello"),
-            source=SessionSource.QQ_GROUP,
-            sender_name="Alice",
-            sender_id="member-1",
+            session_id, enriched, source=SessionSource.QQ_GROUP
         )
     ]
 
-    reminder = str(repository.saved_exchanges[0][1][-1]["text"])
-    assert "Sender: Alice (openid: member-1)" in reminder
-
-
-async def test_sender_identity_is_sanitized() -> None:
-    repository = FakeChatRepository()
-    model = FakeChatModel()
-    service = build_service(repository=repository, model=model)
-    session_id = uuid4()
-
-    await service.send_message(
-        session_id,
-        text_parts("hello"),
-        source=SessionSource.QQ_GROUP,
-        sender_name="  <Alice>\n\tAdmin  ",
-        sender_id="x" * 200,
-    )
-
-    reminder = str(repository.saved_exchanges[0][1][-1]["text"])
-    assert f"Sender: Alice Admin (openid: {'x' * 127}…)" in reminder
-    assert "<Alice>" not in reminder
+    stored_parts = repository.saved_exchanges[0][1]
+    assert len(stored_parts) == 2
+    assert stored_parts[-1] == reminder.model_dump(mode="json")
 
 
 async def test_image_part_reaches_model_and_is_persisted() -> None:

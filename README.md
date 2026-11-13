@@ -69,11 +69,16 @@ image URLs in the same turn:
 }
 ```
 
-The service appends a persisted `<system_reminder>` text part containing the
-current time in `APP_TIMEZONE` (default `Asia/Shanghai`). For QQ group messages
-this part also carries the sender display name and OpenID, for example
-`Sender: Alice (openid: member-1)`. Web UI history hides this internal part
-while model requests retain it.
+The channel adapter appends a persisted `<system_reminder>` text part containing
+the current time in `APP_TIMEZONE` (default `Asia/Shanghai`) before handing the
+contents to the chat service. The service itself is channel-agnostic and stores
+exactly what it receives. For QQ group messages the adapter also adds the sender
+display name and OpenID, for example `Sender: Alice (openid: member-1)`; Web
+turns have no sender line.
+
+The reminder part is returned as-is by the history endpoint so a client can
+parse it (for example to render a timestamp). It is excluded from session-list
+previews and from title generation.
 
 QQ image attachments are forwarded as `image_url` parts using the attachment
 URL returned by the official bot SDK. Other attachment types are ignored.
@@ -196,7 +201,7 @@ and `persona_name` for each session.
 
 `DEFAULT_SYSTEM_PROMPT` and `CHAT_SYSTEM_PROMPT` no longer exist. After
 upgrading, existing sessions have `persona_id = NULL`, so they stop receiving a
-system prompt. QQ group sender attribution lives in the server-appended
+system prompt. QQ group sender attribution lives in the QQ adapter-appended
 `<system_reminder>` part, not in the user text; a persona system prompt can
 explain that format if needed.
 
@@ -210,10 +215,10 @@ default session-list response used by the Web UI.
 
 The official QQ bot API does not expose a real group card or QQ number. Group
 events only provide `author.username` (display name) and `author.member_openid`
-(OpenID), so Gabriel writes `Sender: <username> (openid: <member_openid>)` into
-the per-message `<system_reminder>` part. A missing username degrades to
-`Sender: openid <member_openid>`; C2C messages do not include sender
-attribution.
+(OpenID), so the QQ adapter writes `Sender: <username> (openid: <member_openid>)`
+into the per-message `<system_reminder>` part it appends before calling the chat
+service. A missing username degrades to `Sender: openid <member_openid>`; C2C
+messages do not include sender attribution.
 
 Set the bot's AppID and AppSecret, then enable the connector:
 

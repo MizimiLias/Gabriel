@@ -37,7 +37,6 @@ from app.schemas.content import (
     ContentPart,
     ToolCallPart,
     ToolResultPart,
-    append_system_reminder,
     assistant_text_parts,
     content_parts_for_model,
     dump_content_parts,
@@ -238,23 +237,19 @@ class ChatService:
     async def send_message(
         self,
         session_id: UUID,
-        parts: list[ContentPart],
+        contents: list[ContentPart],
         *,
         source: SessionSource = SessionSource.WEB,
         external_key: str | None = None,
-        sender_name: str | None = None,
-        sender_id: str | None = None,
         persona_id: UUID | None = None,
     ) -> ChatReply:
-        """Generate one complete response and persist the successful exchange."""
+        """Generate one complete response and persist the successful exchange.
+
+        ``contents`` must already be fully assembled by the calling channel
+        adapter, including any runtime reminder block.
+        """
 
         async with await _get_session_lock(session_id):
-            user_parts = append_system_reminder(
-                parts,
-                self._settings.app_timezone,
-                sender_name=sender_name,
-                sender_id=sender_id,
-            )
             session_meta = await self._repository.get_session_meta(session_id)
             history = await self._repository.get_recent_messages(
                 session_id, self._settings.chat_context_message_limit
@@ -264,7 +259,7 @@ class ChatService:
                 requested_persona_id=persona_id,
             )
             existing_title = session_meta.title if session_meta is not None else None
-            messages = self._build_messages(history, user_parts, context.persona)
+            messages = self._build_messages(history, contents, context.persona)
             trace: list[StoredMessageDraft] = []
             if self._agent is None:
                 response = await self._invoke(messages)
@@ -275,7 +270,7 @@ class ChatService:
             if not response:
                 raise ChatUpstreamError("The language model returned an empty response.")
 
-            user_text = preview_text_from_parts(user_parts)
+            user_text = preview_text_from_parts(contents)
             title = await self._resolve_title(
                 source=source,
                 existing_title=existing_title,
@@ -284,7 +279,7 @@ class ChatService:
             )
             stored_message = await self._repository.save_exchange(
                 session_id=session_id,
-                user_contents=dump_content_parts(user_parts),
+                user_contents=dump_content_parts(contents),
                 assistant_contents=dump_content_parts(assistant_text_parts(response)),
                 assistant_message_id=uuid4(),
                 trace_messages=trace,
@@ -298,23 +293,19 @@ class ChatService:
     async def stream_message(
         self,
         session_id: UUID,
-        parts: list[ContentPart],
+        contents: list[ContentPart],
         *,
         source: SessionSource = SessionSource.WEB,
         external_key: str | None = None,
-        sender_name: str | None = None,
-        sender_id: str | None = None,
         persona_id: UUID | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        """Generate one response as text fragments and persist only on completion."""
+        """Generate one response as text fragments and persist only on completion.
+
+        ``contents`` must already be fully assembled by the calling channel
+        adapter, including any runtime reminder block.
+        """
 
         async with await _get_session_lock(session_id):
-            user_parts = append_system_reminder(
-                parts,
-                self._settings.app_timezone,
-                sender_name=sender_name,
-                sender_id=sender_id,
-            )
             session_meta = await self._repository.get_session_meta(session_id)
             history = await self._repository.get_recent_messages(
                 session_id, self._settings.chat_context_message_limit
@@ -324,7 +315,7 @@ class ChatService:
                 requested_persona_id=persona_id,
             )
             existing_title = session_meta.title if session_meta is not None else None
-            messages = self._build_messages(history, user_parts, context.persona)
+            messages = self._build_messages(history, contents, context.persona)
             assistant_message_id = uuid4()
             fragments: list[str] = []
             trace: list[StoredMessageDraft] = []
@@ -376,7 +367,7 @@ class ChatService:
             if not content:
                 raise ChatUpstreamError("The language model returned an empty response.")
 
-            user_text = preview_text_from_parts(user_parts)
+            user_text = preview_text_from_parts(contents)
             title = await self._resolve_title(
                 source=source,
                 existing_title=existing_title,
@@ -385,7 +376,7 @@ class ChatService:
             )
             stored_message = await self._repository.save_exchange(
                 session_id=session_id,
-                user_contents=dump_content_parts(user_parts),
+                user_contents=dump_content_parts(contents),
                 assistant_contents=dump_content_parts(assistant_text_parts(content)),
                 assistant_message_id=assistant_message_id,
                 trace_messages=trace,
@@ -525,7 +516,7 @@ class ChatService:
     def _build_messages(
         self,
         history: list[ChatMessage],
-        parts: list[ContentPart],
+        contents: list[ContentPart],
         persona: PersonaRecord | None,
     ) -> list[BaseMessage]:
         messages: list[BaseMessage] = []
@@ -538,7 +529,7 @@ class ChatService:
                     messages.append(AIMessage(content=preset.content))
         for stored_message in self._trim_history(history):
             messages.append(_message_from_stored(stored_message))
-        messages.append(HumanMessage(content=content_parts_for_model(parts)))
+        messages.append(HumanMessage(content=content_parts_for_model(contents)))
         return messages
 
     @staticmethod

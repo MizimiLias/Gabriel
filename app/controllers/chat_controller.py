@@ -9,10 +9,11 @@ import structlog
 from fastapi import APIRouter, Depends, Path, Query, Request, Response, status
 from sse_starlette import EventSourceResponse, ServerSentEvent
 
-from app.configs.dependencies import get_chat_service, get_request_id
+from app.configs.dependencies import get_app_timezone, get_chat_service, get_request_id
 from app.entities.chat_message import ChatMessage
 from app.entities.chat_session import SessionSource
 from app.exceptions.chat import ChatUpstreamError, PersonaNotFoundError
+from app.reminders import append_runtime_reminder
 from app.repositories.chat_repository import ChatSessionSummaryRow
 from app.schemas.chat import (
     ChatHistoryResponse,
@@ -74,12 +75,12 @@ def _session_summary(row: ChatSessionSummaryRow) -> ChatSessionSummary:
 async def send_message(
     payload: ChatRequest,
     service: Annotated[ChatService, Depends(get_chat_service)],
+    app_timezone: Annotated[str, Depends(get_app_timezone)],
 ) -> ChatResponse:
     """Generate one complete assistant response."""
 
-    reply = await service.send_message(
-        payload.session_id, payload.contents, persona_id=payload.persona_id
-    )
+    contents = append_runtime_reminder(payload.contents, app_timezone)
+    reply = await service.send_message(payload.session_id, contents, persona_id=payload.persona_id)
     return ChatResponse(
         session_id=payload.session_id,
         title=reply.title,
@@ -92,15 +93,17 @@ async def stream_message(
     request: Request,
     payload: ChatRequest,
     service: Annotated[ChatService, Depends(get_chat_service)],
+    app_timezone: Annotated[str, Depends(get_app_timezone)],
 ) -> EventSourceResponse:
     """Generate an assistant response over Server-Sent Events."""
 
     request_id = get_request_id(request)
+    contents = append_runtime_reminder(payload.contents, app_timezone)
 
     async def events() -> AsyncIterator[ServerSentEvent]:
         try:
             async for event in service.stream_message(
-                payload.session_id, payload.contents, persona_id=payload.persona_id
+                payload.session_id, contents, persona_id=payload.persona_id
             ):
                 if isinstance(event, StreamStart):
                     start = StreamStartEvent(

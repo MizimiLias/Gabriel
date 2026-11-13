@@ -100,6 +100,7 @@ async def test_manager_retries_failed_connector(
 async def test_qq_connector_closes_sdk_client() -> None:
     handler = QQMessageHandler(
         app_id="app",
+        app_timezone="Asia/Shanghai",
         service_scope=lambda: None,  # type: ignore[arg-type,return-value]
         event_store_scope=lambda: None,  # type: ignore[arg-type,return-value]
     )
@@ -120,6 +121,7 @@ async def test_qq_connector_closes_sdk_client() -> None:
 async def test_qq_connector_closes_sdk_client_on_cancellation() -> None:
     handler = QQMessageHandler(
         app_id="app",
+        app_timezone="Asia/Shanghai",
         service_scope=lambda: None,  # type: ignore[arg-type,return-value]
         event_store_scope=lambda: None,  # type: ignore[arg-type,return-value]
     )

@@ -29,6 +29,12 @@ def get_request_id(request: Request) -> str:
     return str(getattr(request.state, "request_id", "unknown"))
 
 
+def get_app_timezone() -> str:
+    """Return the configured IANA timezone used for runtime reminders."""
+
+    return get_settings().app_timezone
+
+
 async def get_chat_service(
     db: AsyncSession = Depends(get_db),  # noqa: B008
     model: BaseChatModel = Depends(get_chat_model),  # noqa: B008

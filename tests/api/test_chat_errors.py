@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.configs.dependencies import get_chat_service
+from app.configs.dependencies import get_app_timezone, get_chat_service
 from app.main import app
 from app.services.chat_service import ChatService
 from tests.support import FakeChatModel, FakeChatRepository, make_settings
@@ -24,6 +24,7 @@ async def failing_client() -> AsyncIterator[AsyncClient]:
         return service
 
     app.dependency_overrides[get_chat_service] = override_service
+    app.dependency_overrides[get_app_timezone] = lambda: "Asia/Shanghai"
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client

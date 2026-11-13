@@ -48,6 +48,7 @@ def build_qq_connector(settings: Settings) -> QQBotConnector:
 
     handler = QQMessageHandler(
         app_id=settings.qq_bot_app_id,
+        app_timezone=settings.app_timezone,
         service_scope=chat_service_scope,
         event_store_scope=inbound_event_store_scope,
     )

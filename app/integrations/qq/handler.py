@@ -10,6 +10,7 @@ import structlog
 
 from app.entities.chat_session import SessionSource
 from app.exceptions.chat import ChatUpstreamError
+from app.reminders import append_runtime_reminder, sanitize_reminder_field
 from app.schemas.content import (
     ContentPart,
     ImageURL,
@@ -23,6 +24,8 @@ logger = structlog.get_logger(__name__)
 
 _MAX_INPUT_CHARS = 32_000
 _MAX_REPLY_CHARS = 1_500
+_MAX_SENDER_NAME_CHARS = 64
+_MAX_SENDER_ID_CHARS = 128
 _REPLY_LIMITS = {
     SessionSource.QQ_C2C: 4,
     SessionSource.QQ_GROUP: 5,
@@ -129,6 +132,21 @@ def _group_sender(message: QQInboundMessage) -> tuple[str | None, str | None]:
     return message.sender_name, message.sender_id
 
 
+def _qq_sender_line(message: QQInboundMessage) -> str | None:
+    """Render QQ's group-only sender attribution line for the reminder block."""
+
+    sender_name, sender_id = _group_sender(message)
+    name = sanitize_reminder_field(sender_name, max_chars=_MAX_SENDER_NAME_CHARS)
+    identifier = sanitize_reminder_field(sender_id, max_chars=_MAX_SENDER_ID_CHARS)
+    if name and identifier:
+        return f"Sender: {name} (openid: {identifier})"
+    if name:
+        return f"Sender: {name}"
+    if identifier:
+        return f"Sender: openid {identifier}"
+    return None
+
+
 class QQMessageHandler:
     """Route QQ messages through Gabriel's channel-neutral chat service."""
 
@@ -136,10 +154,12 @@ class QQMessageHandler:
         self,
         *,
         app_id: str,
+        app_timezone: str,
         service_scope: ServiceScope,
         event_store_scope: EventStoreScope,
     ) -> None:
         self._app_id = app_id
+        self._app_timezone = app_timezone
         self._service_scope = service_scope
         self._event_store_scope = event_store_scope
 
@@ -177,15 +197,18 @@ class QQMessageHandler:
             else:
                 parts: list[ContentPart] = [TextPart(text=text) for text in text_parts]
                 parts.extend(ImageURLPart(image_url=ImageURL(url=url)) for url in image_urls)
-                sender_name, sender_id = _group_sender(message)
+                sender_line = _qq_sender_line(message)
+                contents = append_runtime_reminder(
+                    parts,
+                    self._app_timezone,
+                    extra_lines=(sender_line,) if sender_line is not None else (),
+                )
                 async with self._service_scope() as service:
                     reply = await service.send_message(
                         identity.session_id,
-                        parts,
+                        contents,
                         source=message.source,
                         external_key=identity.external_key,
-                        sender_name=sender_name,
-                        sender_id=sender_id,
                     )
                 reply_text = plain_text_from_parts(reply.message.contents)
                 for sequence, part in enumerate(

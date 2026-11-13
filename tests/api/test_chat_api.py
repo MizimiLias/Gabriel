@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.configs.dependencies import get_chat_service
+from app.configs.dependencies import get_app_timezone, get_chat_service
 from app.entities.chat_session import SessionSource
 from app.main import app
 from app.services.chat_service import ChatService
@@ -40,6 +40,7 @@ async def api_context() -> AsyncIterator[
         return service
 
     app.dependency_overrides[get_chat_service] = override_service
+    app.dependency_overrides[get_app_timezone] = lambda: "Asia/Shanghai"
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client, repository, personas
@@ -82,6 +83,8 @@ async def test_json_chat_history_and_delete(api_client: AsyncClient) -> None:
     assert history.json()["messages"][0]["contents"][-1]["text"].startswith(
         "<system_reminder>Current datetime: "
     )
+    # Web has no channel identity to attribute, so the reminder carries no sender line.
+    assert "Sender:" not in history.json()["messages"][0]["contents"][-1]["text"]
 
     renamed = await api_client.patch(
         f"/api/chat/sessions/{session_id}", json={"title": "  A better title  "}
@@ -150,10 +153,15 @@ async def test_json_chat_accepts_text_and_image_parts(
     assert repository.saved_exchanges[0][1][1] == image_part
 
 
-async def test_stream_event_order(api_client: AsyncClient) -> None:
-    response = await api_client.post(
+async def test_stream_event_order(
+    api_context: tuple[AsyncClient, FakeChatRepository, FakePersonaRepository],
+) -> None:
+    client, repository, _personas = api_context
+    session_id = uuid4()
+
+    response = await client.post(
         "/api/chat/stream",
-        json={"session_id": str(uuid4()), "contents": _text_parts("Stream this")},
+        json={"session_id": str(session_id), "contents": _text_parts("Stream this")},
     )
 
     assert response.status_code == 200
@@ -161,6 +169,10 @@ async def test_stream_event_order(api_client: AsyncClient) -> None:
     assert body.index("event: start") < body.index("event: token") < body.index("event: done")
     assert '"delta":"Hello"' in body
     assert '"title":"Remembering details"' in body
+    # The SSE endpoint must enrich the user turn exactly like the JSON endpoint.
+    assert repository.saved_exchanges[0][1][-1]["text"].startswith(
+        "<system_reminder>Current datetime: "
+    )
 
 
 async def test_health_live() -> None:

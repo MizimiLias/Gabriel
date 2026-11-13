@@ -11,3 +11,6 @@ dist/
 build/
 .idea/
 mcp.json
+
+### AI ###
+.superpowers

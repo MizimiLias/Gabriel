@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import HumanMessage
@@ -14,7 +15,7 @@ from app.integrations.qq.handler import (
     resolve_qq_session,
     split_qq_reply,
 )
-from app.schemas.content import plain_text_from_parts
+from app.schemas.content import TextPart, plain_text_from_parts
 from app.services.chat_service import ChatService
 from tests.support import (
     FakeChatModel,
@@ -98,6 +99,7 @@ def _handler(
 
     return QQMessageHandler(
         app_id="app-1",
+        app_timezone="Asia/Shanghai",
         service_scope=service_scope,
         event_store_scope=store_scope,
     )
@@ -568,3 +570,54 @@ async def test_oversized_group_message_does_not_persist_sender_metadata() -> Non
 
     assert repository.messages == {}
     assert replies == [("消息过长，请缩短后再试。", 1)]  # noqa: RUF001
+
+
+async def test_handler_enriches_contents_before_calling_service() -> None:
+    """The adapter owns reminder assembly; the service receives finished contents."""
+
+    captured: dict[str, object] = {}
+
+    class RecordingService:
+        async def send_message(
+            self, session_id: object, contents: object, **kwargs: object
+        ) -> object:
+            captured["contents"] = contents
+            captured["kwargs"] = kwargs
+            message = SimpleNamespace(contents=[{"type": "text", "text": "answer"}])
+            return SimpleNamespace(message=message)
+
+    @asynccontextmanager
+    async def service_scope() -> AsyncIterator[RecordingService]:
+        yield RecordingService()
+
+    @asynccontextmanager
+    async def store_scope() -> AsyncIterator[FakeEventStore]:
+        yield FakeEventStore()
+
+    handler = QQMessageHandler(
+        app_id="app-1",
+        app_timezone="Asia/Shanghai",
+        service_scope=service_scope,  # type: ignore[arg-type]
+        event_store_scope=store_scope,
+    )
+
+    await handler.handle(
+        _inbound_message(
+            source=SessionSource.QQ_GROUP,
+            event_id="event-1",
+            conversation_id="group-1",
+            content="hello",
+            replies=[],
+            sender_name="Alice",
+            sender_id="member-1",
+        )
+    )
+
+    contents = captured["contents"]
+    assert isinstance(contents, list)
+    assert contents[0] == TextPart(text="hello")
+    reminder = contents[-1]
+    assert isinstance(reminder, TextPart)
+    assert reminder.text.startswith("<system_reminder>Current datetime: ")
+    assert "Sender: Alice (openid: member-1)" in reminder.text
+    assert set(captured["kwargs"]) == {"source", "external_key"}
