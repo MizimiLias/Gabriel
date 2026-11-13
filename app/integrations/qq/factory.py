@@ -1,43 +1,11 @@
 """Dependency assembly for the QQ integration."""
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-
 from app.configs.agent import get_chat_agent
-from app.configs.database import SessionFactory
 from app.configs.llm import build_chat_model
-from app.configs.settings import Settings, get_settings
+from app.configs.settings import Settings
 from app.integrations.qq.connector import QQBotConnector
 from app.integrations.qq.handler import QQMessageHandler
-from app.repositories.chat_repository import ChatRepository, InboundEventRepository
-from app.repositories.persona_repository import PersonaRepository
-from app.services.chat_service import ChatService
-
-
-@asynccontextmanager
-async def chat_service_scope() -> AsyncIterator[ChatService]:
-    """Create a database-backed chat service for one inbound event."""
-
-    settings = get_settings()
-    # QQ is a public channel: operators can disable tool calling for it while
-    # keeping MCP tools available to the loopback-only Web API.
-    agent = get_chat_agent() if settings.qq_mcp_enabled else None
-    async with SessionFactory() as session:
-        yield ChatService(
-            ChatRepository(session),
-            build_chat_model(),
-            settings,
-            PersonaRepository(session),
-            agent=agent,
-        )
-
-
-@asynccontextmanager
-async def inbound_event_store_scope() -> AsyncIterator[InboundEventRepository]:
-    """Create a short-lived idempotency store for one event operation."""
-
-    async with SessionFactory() as session:
-        yield InboundEventRepository(session)
+from app.integrations.scopes import build_service_scope, inbound_event_store_scope
 
 
 def build_qq_connector(settings: Settings) -> QQBotConnector:
@@ -49,7 +17,11 @@ def build_qq_connector(settings: Settings) -> QQBotConnector:
     handler = QQMessageHandler(
         app_id=settings.qq_bot_app_id,
         app_timezone=settings.app_timezone,
-        service_scope=chat_service_scope,
+        service_scope=build_service_scope(
+            mcp_enabled=settings.qq_mcp_enabled,
+            model_factory=build_chat_model,
+            agent_factory=get_chat_agent,
+        ),
         event_store_scope=inbound_event_store_scope,
     )
     return QQBotConnector(

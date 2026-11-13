@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Path, Query, Request, Response, status
 from sse_starlette import EventSourceResponse, ServerSentEvent
 
 from app.configs.dependencies import get_app_timezone, get_chat_service, get_request_id
-from app.entities.chat_message import ChatMessage
+from app.entities.chat_message import ChatMessage, MessageRole
 from app.entities.chat_session import SessionSource
 from app.exceptions.chat import ChatUpstreamError, PersonaNotFoundError
 from app.reminders import append_runtime_reminder
@@ -47,11 +47,9 @@ router = APIRouter(prefix="/api/chat", tags=["chat"])
 
 
 def _message_response(message: ChatMessage) -> ChatMessageResponse:
-    if message.role not in {"user", "assistant", "tool"}:
-        raise ValueError(f"Unsupported persisted message role: {message.role}")
     return ChatMessageResponse(
         id=message.id,
-        role=message.role,
+        role=MessageRole(message.role),
         contents=message.contents,
         created_at=message.created_at,
     )

@@ -41,7 +41,10 @@ class Settings(BaseSettings):
     chat_temperature: float = Field(default=0.8, ge=0.0, le=2.0)
     chat_timeout_seconds: float = Field(default=60.0, gt=0)
     chat_max_retries: int = Field(default=2, ge=0, le=10)
-    chat_context_message_limit: int = Field(default=200, ge=1, le=1000)
+    chat_context_max_tokens_web: int = Field(default=600_000, ge=1)
+    chat_context_max_tokens: int = Field(default=200_000, ge=1)
+    chat_compaction_keep_messages: int = Field(default=20, ge=2)
+    chat_model_context_tokens: int | None = Field(default=None, ge=1)
 
     mcp_enabled: bool = False
     mcp_config_path: str = "mcp.json"
@@ -51,6 +54,11 @@ class Settings(BaseSettings):
     qq_bot_app_id: str | None = None
     qq_bot_app_secret: SecretStr | None = None
     qq_mcp_enabled: bool = True
+
+    dingtalk_bot_enabled: bool = False
+    dingtalk_bot_client_id: str | None = None
+    dingtalk_bot_client_secret: SecretStr | None = None
+    dingtalk_mcp_enabled: bool = True
 
     embedding_base_url: str | None = None
     embedding_api_key: SecretStr | None = None
@@ -102,6 +110,22 @@ class Settings(BaseSettings):
             ]
             if missing_qq:
                 raise ValueError(f"QQ_BOT_ENABLED=true requires: {', '.join(missing_qq)}")
+
+        if self.dingtalk_bot_enabled:
+            missing_dingtalk = [
+                name
+                for name, value in (
+                    ("DINGTALK_BOT_CLIENT_ID", self.dingtalk_bot_client_id),
+                    ("DINGTALK_BOT_CLIENT_SECRET", self.dingtalk_bot_client_secret),
+                )
+                if value is None
+                or (isinstance(value, str) and not value.strip())
+                or (isinstance(value, SecretStr) and not value.get_secret_value())
+            ]
+            if missing_dingtalk:
+                raise ValueError(
+                    f"DINGTALK_BOT_ENABLED=true requires: {', '.join(missing_dingtalk)}"
+                )
         return self
 
     @property

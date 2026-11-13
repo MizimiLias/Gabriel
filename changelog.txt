@@ -1,4 +1,7 @@
-0.0.1
+0.1.0 add dingtalk integration
 
 1. refactor parts field in ChatMessage to contents
 2. move system_reminder assembly out of ChatService into channel adapters
+3. persist the persona system prompt and preset dialogue as session header rows
+4. replay full history and compact it with an LLM summary past a token budget
+5. add a DingTalk Stream bot and extract the channel-neutral inbound pipeline

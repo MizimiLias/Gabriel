@@ -2,7 +2,7 @@
 
 import asyncio
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID, uuid4
@@ -25,16 +25,18 @@ from app.configs.settings import Settings
 from app.entities.chat_message import ChatMessage
 from app.entities.chat_session import SessionSource
 from app.exceptions.chat import ChatUpstreamError, PersonaNotFoundError
-from app.prompts import TITLE_SYSTEM_PROMPT
+from app.prompts import COMPACTION_SYSTEM_PROMPT, TITLE_SYSTEM_PROMPT
 from app.repositories.chat_repository import (
     ChatRepository,
     ChatSessionMeta,
     ChatSessionSummaryRow,
+    StoredHeaderMessage,
     StoredMessageDraft,
 )
 from app.repositories.persona_repository import PersonaRecord, PersonaRepository
 from app.schemas.content import (
     ContentPart,
+    TextPart,
     ToolCallPart,
     ToolResultPart,
     assistant_text_parts,
@@ -42,13 +44,19 @@ from app.schemas.content import (
     dump_content_parts,
     parse_stored_parts,
     parts_from_trace_message,
+    plain_text_from_parts,
     preview_text_from_parts,
 )
+from app.token_budget import count_message_tokens
 
 logger = structlog.get_logger(__name__)
 
 _MAX_TITLE_LENGTH = 80
 _TITLE_CONTEXT_LIMIT = 3_000
+# Rows kept verbatim after compaction; also reserves headroom under a model limit.
+_COMPACTION_RESERVE_TOKENS = 100
+# Upper bound on the transcript handed to the summarizer in one call.
+_COMPACTION_INPUT_LIMIT = 200_000
 
 _session_locks: dict[UUID, asyncio.Lock] = {}
 _locks_guard = asyncio.Lock()
@@ -141,10 +149,23 @@ def _has_tool_calls(stored: ChatMessage) -> bool:
     return any(isinstance(part, ToolCallPart) for part in parse_stored_parts(stored.contents))
 
 
+def _message_from_header(header: StoredHeaderMessage) -> BaseMessage:
+    """Rebuild the LangChain message for a persona snapshot row."""
+
+    content = content_parts_for_model(header.contents)
+    if header.role == "system":
+        return SystemMessage(content=content)
+    if header.role == "assistant":
+        return AIMessage(content=content)
+    return HumanMessage(content=content)
+
+
 def _message_from_stored(stored: ChatMessage) -> BaseMessage:
     """Rebuild one LangChain message from its persisted content parts."""
 
     parts = parse_stored_parts(stored.contents)
+    if stored.role == "system":
+        return SystemMessage(content=content_parts_for_model(parts))
     if stored.role == "tool":
         result = next((part for part in parts if isinstance(part, ToolResultPart)), None)
         if result is None:
@@ -164,6 +185,9 @@ def _message_from_stored(stored: ChatMessage) -> BaseMessage:
         ]
         content = content_parts_for_model(parts)
         return AIMessage(content=content if content else "", tool_calls=tool_calls)
+
+    if stored.role != "user":
+        raise ValueError(f"Unsupported persisted message role: {stored.role}")
 
     return HumanMessage(content=content_parts_for_model(parts))
 
@@ -211,10 +235,32 @@ def _tool_result_draft(event: AgentToolResult) -> StoredMessageDraft:
 
 @dataclass(frozen=True, slots=True)
 class _ChatContext:
-    """Persona data used to assemble one model request."""
+    """Persona snapshot to freeze into a brand-new session."""
 
     persona: PersonaRecord | None
-    persona_id_for_new_session: UUID | None
+
+    @property
+    def persona_id(self) -> UUID | None:
+        return self.persona.persona_id if self.persona is not None else None
+
+    def header_messages(self) -> list[StoredHeaderMessage]:
+        """Return the persona rows to persist before the first turn."""
+
+        if self.persona is None:
+            return []
+        return [
+            StoredHeaderMessage(
+                role="system",
+                contents=dump_content_parts([TextPart(text=self.persona.system_prompt)]),
+            ),
+            *(
+                StoredHeaderMessage(
+                    role=preset.role,
+                    contents=dump_content_parts([TextPart(text=preset.content)]),
+                )
+                for preset in self.persona.messages
+            ),
+        ]
 
 
 class ChatService:
@@ -251,15 +297,15 @@ class ChatService:
 
         async with await _get_session_lock(session_id):
             session_meta = await self._repository.get_session_meta(session_id)
-            history = await self._repository.get_recent_messages(
-                session_id, self._settings.chat_context_message_limit
-            )
             context = await self._resolve_chat_context(
                 session_meta=session_meta,
                 requested_persona_id=persona_id,
             )
+            header = context.header_messages()
+            history = await self._load_history(session_id)
+            history = await self._compact_if_needed(session_id, source, history, contents)
             existing_title = session_meta.title if session_meta is not None else None
-            messages = self._build_messages(history, contents, context.persona)
+            messages = self._build_messages(history, contents, header)
             trace: list[StoredMessageDraft] = []
             if self._agent is None:
                 response = await self._invoke(messages)
@@ -286,7 +332,8 @@ class ChatService:
                 title=title,
                 source=source,
                 external_key=external_key,
-                persona_id=context.persona_id_for_new_session,
+                persona_id=context.persona_id,
+                header_messages=header,
             )
             return ChatReply(message=stored_message, title=title)
 
@@ -307,15 +354,15 @@ class ChatService:
 
         async with await _get_session_lock(session_id):
             session_meta = await self._repository.get_session_meta(session_id)
-            history = await self._repository.get_recent_messages(
-                session_id, self._settings.chat_context_message_limit
-            )
             context = await self._resolve_chat_context(
                 session_meta=session_meta,
                 requested_persona_id=persona_id,
             )
+            header = context.header_messages()
+            history = await self._load_history(session_id)
+            history = await self._compact_if_needed(session_id, source, history, contents)
             existing_title = session_meta.title if session_meta is not None else None
-            messages = self._build_messages(history, contents, context.persona)
+            messages = self._build_messages(history, contents, header)
             assistant_message_id = uuid4()
             fragments: list[str] = []
             trace: list[StoredMessageDraft] = []
@@ -383,7 +430,8 @@ class ChatService:
                 title=title,
                 source=source,
                 external_key=external_key,
-                persona_id=context.persona_id_for_new_session,
+                persona_id=context.persona_id,
+                header_messages=header,
             )
             yield StreamDone(
                 session_id=session_id,
@@ -391,6 +439,117 @@ class ChatService:
                 title=title,
                 created_at=stored_message.created_at,
             )
+
+    async def _load_history(self, session_id: UUID) -> list[ChatMessage]:
+        """Return the full active history that will be replayed to the model."""
+
+        return await self._repository.get_all_messages(session_id)
+
+    def _context_budget(self, source: SessionSource) -> int:
+        """Return the token budget for one channel."""
+
+        budget = (
+            self._settings.chat_context_max_tokens_web
+            if source is SessionSource.WEB
+            else self._settings.chat_context_max_tokens
+        )
+        model_limit = self._settings.chat_model_context_tokens
+        if model_limit is None:
+            return budget
+        reserve = self._settings.chat_compaction_keep_messages * _COMPACTION_RESERVE_TOKENS
+        return max(1, min(budget, model_limit - reserve))
+
+    async def _compact_if_needed(
+        self,
+        session_id: UUID,
+        source: SessionSource,
+        history: list[ChatMessage],
+        contents: Sequence[ContentPart],
+    ) -> list[ChatMessage]:
+        """Summarize the oldest active messages when the next turn would overflow."""
+
+        if not history:
+            return history
+        budget = self._context_budget(source)
+        pending = count_message_tokens("user", dump_content_parts(contents))
+        used = sum(count_message_tokens(row.role, row.contents) for row in history) + pending
+        if used <= budget:
+            return history
+
+        # The persona header is the session's identity: never summarize it away.
+        candidates = [row for row in history if row.kind != "persona"]
+        keep = self._settings.chat_compaction_keep_messages
+        if len(candidates) <= keep:
+            logger.info(
+                "chat_compaction_skipped",
+                session_id=str(session_id),
+                reason="nothing_to_compact",
+                used_tokens=used,
+                budget=budget,
+            )
+            return history
+
+        to_summarize = candidates[:-keep]
+        retained = [row for row in history if row not in to_summarize]
+        summary_text = await self._summarize(to_summarize)
+        if summary_text is None:
+            return history
+
+        # Anchor the summary before the oldest non-persona row that survives, so the
+        # persona header stays the model's first messages.
+        surviving_dialogue = [
+            row.sequence for row in retained if row.kind != "persona"
+        ]
+        if surviving_dialogue:
+            anchor = min(surviving_dialogue) - 1
+        else:
+            # Nothing but the persona header survives: place the summary after it.
+            anchor = max((row.sequence for row in retained), default=0) + 1
+        sequence = await self._repository.next_sequence_near(
+            session_id, anchor, releasing_ids=[row.id for row in to_summarize]
+        )
+        await self._repository.compact_session(
+            session_id,
+            summarized_message_ids=[row.id for row in to_summarize],
+            summary_contents=dump_content_parts(
+                [TextPart(text=f"<conversation_summary>{summary_text}</conversation_summary>")]
+            ),
+            sequence=sequence,
+        )
+        logger.info(
+            "chat_compacted",
+            session_id=str(session_id),
+            summarized_count=len(to_summarize),
+            used_tokens=used,
+            budget=budget,
+        )
+        return await self._load_history(session_id)
+
+    async def _summarize(self, messages: Sequence[ChatMessage]) -> str | None:
+        """Ask the model for one compact transcript summary."""
+
+        transcript = "\n\n".join(
+            f"{row.role}: {plain_text_from_parts(row.contents)}"
+            for row in messages
+        ).strip()
+        if not transcript:
+            return None
+        try:
+            response = await self._model.ainvoke(
+                [
+                    SystemMessage(content=COMPACTION_SYSTEM_PROMPT),
+                    HumanMessage(content=transcript[:_COMPACTION_INPUT_LIMIT]),
+                ]
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "chat_compaction_failed",
+                error_type=type(exc).__name__,
+            )
+            return None
+        return response.text.strip() or None
 
     async def get_history(
         self, session_id: UUID, limit: int
@@ -486,47 +645,31 @@ class ChatService:
         session_meta: ChatSessionMeta | None,
         requested_persona_id: UUID | None,
     ) -> _ChatContext:
-        """Resolve the persona for an existing or new session."""
+        """Resolve the persona snapshot for a brand-new session only."""
 
-        if session_meta is not None:
-            persona = await self._load_persona(session_meta.persona_id)
-            return _ChatContext(persona=persona, persona_id_for_new_session=None)
-
-        if requested_persona_id is None:
-            return _ChatContext(persona=None, persona_id_for_new_session=None)
+        if session_meta is not None or requested_persona_id is None:
+            return _ChatContext(persona=None)
 
         if self._persona_repository is None:
             raise RuntimeError("A persona repository is required to bind a persona.")
         persona = await self._persona_repository.get(requested_persona_id)
         if persona is None:
             raise PersonaNotFoundError("The requested persona does not exist.")
-        return _ChatContext(
-            persona=persona,
-            persona_id_for_new_session=persona.persona_id,
-        )
-
-    async def _load_persona(self, persona_id: UUID | None) -> PersonaRecord | None:
-        if persona_id is None or self._persona_repository is None:
-            return None
-        persona = await self._persona_repository.get(persona_id)
-        if persona is None:
-            logger.warning("chat_persona_missing", persona_id=str(persona_id))
-        return persona
+        return _ChatContext(persona=persona)
 
     def _build_messages(
         self,
         history: list[ChatMessage],
         contents: list[ContentPart],
-        persona: PersonaRecord | None,
+        header: Sequence[StoredHeaderMessage] = (),
     ) -> list[BaseMessage]:
-        messages: list[BaseMessage] = []
-        if persona is not None:
-            messages.append(SystemMessage(content=persona.system_prompt))
-            for preset in persona.messages:
-                if preset.role == "user":
-                    messages.append(HumanMessage(content=preset.content))
-                else:
-                    messages.append(AIMessage(content=preset.content))
+        """Rebuild the model request from persisted or about-to-be-persisted rows.
+
+        ``header`` carries the persona snapshot only on the turn that creates the
+        session; afterwards the same rows are part of ``history``.
+        """
+
+        messages: list[BaseMessage] = [_message_from_header(message) for message in header]
         for stored_message in self._trim_history(history):
             messages.append(_message_from_stored(stored_message))
         messages.append(HumanMessage(content=content_parts_for_model(contents)))
@@ -534,17 +677,29 @@ class ChatService:
 
     @staticmethod
     def _trim_history(history: list[ChatMessage]) -> list[ChatMessage]:
-        """Drop leading rows that would break the tool-call protocol.
+        """Drop leading rows that would break tool-call replay.
 
         A context window can start in the middle of a turn. Leading tool results,
         or an assistant tool-call message whose results were cut off, cannot be
         replayed to an OpenAI-compatible model, so skip them. A plain assistant
         answer is safe to keep as the oldest message.
+
+        Every stored system row survives, wherever it sits: they carry the persona
+        snapshot and compaction summaries, and dropping one would silently change
+        the session's instructions.
         """
 
-        for index, message in enumerate(history):
+        start = 0
+        while start < len(history) and history[start].role == "system":
+            start += 1
+
+        def _keeping_system_rows(cut: int) -> list[ChatMessage]:
+            kept_system = [row for row in history[start:cut] if row.role == "system"]
+            return [*history[:start], *kept_system, *history[cut:]]
+
+        for index, message in enumerate(history[start:], start=start):
             if message.role == "user":
-                return history[index:]
+                return _keeping_system_rows(index)
             if message.role == "assistant" and not _has_tool_calls(message):
-                return history[index:]
-        return []
+                return _keeping_system_rows(index)
+        return _keeping_system_rows(len(history))

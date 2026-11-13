@@ -11,7 +11,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 
 from app.agents.runtime import AgentEvent, AgentResult
 from app.configs.settings import Settings
-from app.entities.chat_message import ChatMessage
+from app.entities.chat_message import ChatMessage, MessageKind
 from app.entities.chat_session import SessionSource
 from app.exceptions.chat import (
     ChatSessionNotFoundError,
@@ -23,6 +23,7 @@ from app.prompts import TITLE_SYSTEM_PROMPT
 from app.repositories.chat_repository import (
     ChatSessionMeta,
     ChatSessionSummaryRow,
+    StoredHeaderMessage,
     StoredMessageDraft,
 )
 from app.repositories.persona_repository import (
@@ -72,7 +73,6 @@ def make_settings(**overrides: Any) -> Settings:
         "chat_base_url": "https://example.invalid/v1",
         "chat_api_key": "test-key",
         "chat_model": "test-model",
-        "chat_context_message_limit": 20,
         "qq_bot_enabled": False,
     }
     values.update(overrides)
@@ -172,6 +172,9 @@ class FakeChatRepository:
     async def get_recent_messages(self, session_id: UUID, limit: int) -> list[ChatMessage]:
         return self.messages.get(session_id, [])[-limit:]
 
+    async def get_all_messages(self, session_id: UUID) -> list[ChatMessage]:
+        return list(self.messages.get(session_id, []))
+
     async def get_history(
         self, session_id: UUID, limit: int
     ) -> tuple[str | None, list[ChatMessage]]:
@@ -228,39 +231,63 @@ class FakeChatRepository:
         assistant_contents: list[dict[str, Any]],
         assistant_message_id: UUID,
         trace_messages: Sequence[StoredMessageDraft] = (),
+        header_messages: Sequence[StoredHeaderMessage] = (),
         title: str | None = None,
         source: SessionSource = SessionSource.WEB,
         external_key: str | None = None,
         persona_id: UUID | None = None,
     ) -> ChatMessage:
         now = datetime.now(UTC)
+        created = session_id not in self.messages
+        existing = self.messages.setdefault(session_id, [])
+        next_sequence = max((row.sequence or 0 for row in existing), default=0) + 1
+        header_rows = [
+            ChatMessage(
+                id=uuid4(),
+                session_id=session_id,
+                role=header.role,
+                kind=MessageKind.PERSONA.value,
+                contents=header.contents,
+                sequence=next_sequence + offset,
+                created_at=now,
+            )
+            for offset, header in enumerate(header_messages)
+        ]
+        next_sequence += len(header_rows)
         user_message = ChatMessage(
             id=uuid4(),
             session_id=session_id,
             role="user",
+            kind=MessageKind.DIALOGUE.value,
             contents=user_contents,
+            sequence=next_sequence,
             created_at=now,
         )
+        next_sequence += 1
         trace_messages = list(trace_messages)
         trace_rows = [
             ChatMessage(
                 id=uuid4(),
                 session_id=session_id,
                 role=draft.role,
+                kind=MessageKind.DIALOGUE.value,
                 contents=draft.contents,
+                sequence=next_sequence + offset,
                 created_at=now,
             )
-            for draft in trace_messages
+            for offset, draft in enumerate(trace_messages)
         ]
         assistant_message = ChatMessage(
             id=assistant_message_id,
             session_id=session_id,
             role="assistant",
+            kind=MessageKind.DIALOGUE.value,
             contents=assistant_contents,
+            sequence=next_sequence + len(trace_messages),
             created_at=now,
         )
         self.messages.setdefault(session_id, []).extend(
-            [user_message, *trace_rows, assistant_message]
+            [*(header_rows if created else []), user_message, *trace_rows, assistant_message]
         )
         self.titles.setdefault(session_id, title)
         self.sources.setdefault(session_id, source)
@@ -276,6 +303,59 @@ class FakeChatRepository:
         self.titles[session_id] = title
         rows = await self.list_sessions(self.sources.get(session_id, SessionSource.WEB))
         return next(row for row in rows if row.session_id == session_id)
+
+    async def compact_session(
+        self,
+        session_id: UUID,
+        *,
+        summarized_message_ids: Sequence[UUID],
+        summary_contents: list[dict[str, Any]],
+        sequence: int,
+    ) -> ChatMessage:
+        now = datetime.now(UTC)
+        summary = ChatMessage(
+            id=uuid4(),
+            session_id=session_id,
+            role="system",
+            kind=MessageKind.SUMMARY.value,
+            contents=summary_contents,
+            sequence=sequence,
+            created_at=now,
+        )
+        summarized = set(summarized_message_ids)
+        rows = self.messages.setdefault(session_id, [])
+        for row in rows:
+            if row.id in summarized:
+                row.deleted_at = now
+        rows.append(summary)
+        rows.sort(key=lambda row: row.sequence or 0)
+        return summary
+
+    async def next_sequence_near(
+        self,
+        session_id: UUID,
+        sequence: int,
+        *,
+        releasing_ids: Sequence[UUID] = (),
+    ) -> int:
+        # Mirror the repository: only active rows reserve a sequence slot, and rows
+        # about to be soft-deleted in the same transaction release theirs.
+        releasing = set(releasing_ids)
+        occupied = {
+            row.sequence
+            for row in self.messages.get(session_id, [])
+            if row.sequence is not None
+            and row.deleted_at is None
+            and row.id not in releasing
+        }
+        candidate = sequence
+        while candidate in occupied:
+            candidate -= 1
+        if candidate < 1:
+            candidate = sequence
+            while candidate in occupied:
+                candidate += 1
+        return candidate
 
     async def delete_session(self, session_id: UUID) -> None:
         self.messages.pop(session_id, None)

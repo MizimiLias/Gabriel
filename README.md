@@ -128,19 +128,50 @@ after the first successful exchange. Title generation falls back to the first
 user message if the model call fails. Sessions from other channels (such as QQ)
 have no title.
 
-Health endpoints are `/health/live` and `/health/ready`.
+Health endpoints are `/api/health/live` and `/api/health/ready`.
+
+## Conversation memory
+
+Every active row in `chat_messages` is replayed to the model, oldest first, with
+no row-count window. Once the estimated prompt would exceed the channel budget
+(`CHAT_CONTEXT_MAX_TOKENS_WEB`, default 600000 tokens for web, and
+`CHAT_CONTEXT_MAX_TOKENS`, default 200000 for every other channel), the oldest
+messages are summarized by the chat model into one `system` row and the rows it
+replaces are soft-deleted (`deleted_at` is set, so they can be recovered).
+
+- The persona header (`kind = 'persona'`) is never summarized away.
+- `CHAT_COMPACTION_KEEP_MESSAGES` (default 20) rows stay verbatim after a
+  compaction.
+- Token counts come from `tiktoken`'s `cl100k_base` encoding, which is an
+  estimate for non-OpenAI providers; leave headroom.
+- Set `CHAT_MODEL_CONTEXT_TOKENS` to your provider's real context window. The
+  effective budget becomes the smaller of the channel budget and that value
+  minus a reserve, which prevents a turn from failing just before it would have
+  compacted.
+- If the summarization call fails, the turn proceeds with the uncompacted
+  history and a warning is logged.
+
+Deleting a session still removes its rows outright; soft deletion applies only
+to compaction.
 
 ## Personas
 
-A persona is a named system prompt plus optional preset dialogue. Preset
-dialogue is injected as few-shot context between the system prompt and the
-persisted conversation history; it is never stored in `chat_messages`, never
-appears in session history, and does not consume message sequence numbers.
-Personas are read from PostgreSQL on every message, so edits take effect on the
-next request.
+A persona is a named system prompt plus optional preset dialogue. When a session
+is created, the system prompt and every preset message are written into
+`chat_messages` as the session's header rows (`kind = 'persona'`); from then on
+the database history is the only input to the model, with no per-request
+splicing.
 
-There is no global system prompt. A session without a persona sends no system
-message at all — only its persisted history and the new user message.
+The header is a snapshot: **edits to a persona affect only sessions created
+afterwards.** To change the persona of an existing conversation, delete the
+session and start a new one. Deleting a persona likewise leaves existing
+sessions untouched. Header rows appear in the history and sessions APIs like
+any other message.
+
+There is no global system prompt. A session created without a persona has no
+header and no system message — only its persisted history and the new user
+message. That is the default for any channel that does not pass `persona_id`,
+including QQ and DingTalk.
 
 Manage personas:
 
@@ -188,20 +219,17 @@ curl -X POST http://127.0.0.1:8086/api/chat \
   -d '{"session_id":"3fa85f64-5717-4562-b3fc-2c963f66afa6","contents":[{"type":"text","text":"Hello"}],"persona_id":"<persona-id>"}'
 ```
 
-There is no API for switching a persona mid-session. Update the database
-directly; the next message picks it up. This also works for QQ sessions:
+There is no API for switching a persona mid-session. Updating
+`chat_sessions.persona_id` directly changes only the reported association; the
+conversation keeps the header it was created with, and the next message replays
+that header. Delete the session and start a new one to switch personas.
 
-```sql
-UPDATE chat_sessions SET persona_id = '<persona-id>' WHERE session_id = '<session-id>';
-```
+Deleting a persona clears `chat_sessions.persona_id` (`ON DELETE SET NULL`) but
+does not remove header rows from existing sessions. `GET /api/chat/sessions`
+reports `persona_id` and `persona_name` for each session.
 
-Deleting a persona clears the reference (`ON DELETE SET NULL`) and the session
-falls back to no system prompt. `GET /api/chat/sessions` reports `persona_id`
-and `persona_name` for each session.
-
-`DEFAULT_SYSTEM_PROMPT` and `CHAT_SYSTEM_PROMPT` no longer exist. After
-upgrading, existing sessions have `persona_id = NULL`, so they stop receiving a
-system prompt. QQ group sender attribution lives in the QQ adapter-appended
+`DEFAULT_SYSTEM_PROMPT` and `CHAT_SYSTEM_PROMPT` no longer exist. QQ and
+DingTalk group sender attribution lives in the adapter-appended
 `<system_reminder>` part, not in the user text; a persona system prompt can
 explain that format if needed.
 
@@ -236,17 +264,52 @@ uv run alembic upgrade head
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8086 --workers 1
 ```
 
-`QQ_BOT_ENABLED=false` prevents the SDK client from being created. Changes to
-the flag require a service restart. Keep exactly one Uvicorn worker while QQ is
-enabled; multiple workers would create duplicate QQ WebSocket connections.
+`QQ_BOT_ENABLED=false` prevents the SDK client from being created, and the
+`botpy` package is not imported either. Changes to the flag require a service
+restart. Keep exactly one Uvicorn worker while QQ is enabled; multiple workers
+would create duplicate QQ WebSocket connections.
+
+## DingTalk bot
+
+Gabriel supports the DingTalk robot in Stream mode via the official
+`dingtalk-stream` SDK. Like QQ, the process opens an outbound Stream connection,
+so no public callback URL is needed. Direct messages use one session per staff
+member; group chats share one session per conversation. DingTalk sessions carry
+the `dingtalk_c2c` / `dingtalk_group` sources and, like QQ sessions, are hidden
+from the default web session list.
+
+V1 accepts text and rich-text messages. Images and files are delivered by
+DingTalk as download codes rather than URLs, so the bot answers that only text
+is supported instead of downloading them.
+
+```dotenv
+DINGTALK_BOT_ENABLED=true
+DINGTALK_BOT_CLIENT_ID=your-client-id
+DINGTALK_BOT_CLIENT_SECRET=your-client-secret
+DINGTALK_MCP_ENABLED=false
+```
+
+The values come from the DingTalk developer console (robot app's Client ID and
+Client Secret). Callbacks are acknowledged immediately and processed in the
+background, so DingTalk does not redeliver; a redelivered event is still ignored
+because inbound events are claimed once in PostgreSQL.
+
+`DINGTALK_BOT_ENABLED=false` imports no DingTalk SDK code and opens no
+connection. The flag is read at startup only, so changing it requires a restart.
+Keep one worker per bot connection for the same reason as QQ.
+
+Both bots use the same channel-neutral pipeline: an adapter maps platform
+payloads, the shared handler claims the event, appends the runtime reminder,
+calls the chat service once, and splits the reply. `QQ_MCP_ENABLED` and
+`DINGTALK_MCP_ENABLED` gate tool calling per public channel.
 
 ## MCP tools
 
 Gabriel can call tools exposed by external MCP servers. Tools are discovered at
 startup with LangChain's `MCPAdapter` and injected into a `create_agent` loop, so
 the model can call them before producing its answer. Tools are global: every
-persona and channel (Web and QQ) shares the same set, and the set is loaded once
-at startup, so restart the service after editing `mcp.json`.
+persona and channel (Web, QQ, and DingTalk) shares the same set, and the set is
+loaded once at startup, so restart the service after editing `mcp.json`.
 
 Servers are configured in `mcp.json` at the repository root:
 

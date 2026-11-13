@@ -50,6 +50,14 @@ class StoredMessageDraft:
     contents: list[dict[str, Any]]
 
 
+@dataclass(frozen=True, slots=True)
+class StoredHeaderMessage:
+    """One persona snapshot row written when a session is created."""
+
+    role: Literal["system", "user", "assistant"]
+    contents: list[dict[str, Any]]
+
+
 class ChatRepository:
     """Database gateway for chat state."""
 
@@ -57,16 +65,96 @@ class ChatRepository:
         self._session = session
 
     async def get_recent_messages(self, session_id: UUID, limit: int) -> list[ChatMessage]:
-        """Return the most recent messages in chronological order."""
+        """Return the most recent active messages in chronological order."""
 
         statement = (
             select(ChatMessage)
-            .where(ChatMessage.session_id == session_id)
+            .where(ChatMessage.session_id == session_id, ChatMessage.deleted_at.is_(None))
             .order_by(ChatMessage.sequence.desc())
             .limit(limit)
         )
         result = await self._session.scalars(statement)
         return list(reversed(result.all()))
+
+    async def get_all_messages(self, session_id: UUID) -> list[ChatMessage]:
+        """Return every active message of a session in chronological order."""
+
+        statement = (
+            select(ChatMessage)
+            .where(ChatMessage.session_id == session_id, ChatMessage.deleted_at.is_(None))
+            .order_by(ChatMessage.sequence)
+        )
+        result = await self._session.scalars(statement)
+        return list(result.all())
+
+    async def compact_session(
+        self,
+        session_id: UUID,
+        *,
+        summarized_message_ids: Sequence[UUID],
+        summary_contents: list[dict[str, Any]],
+        sequence: int,
+    ) -> ChatMessage:
+        """Replace summarized rows with one summary row, in a single transaction.
+
+        The summarized rows are soft-deleted so a bad summary can be reverted; the
+        summary row reuses a sequence slot immediately before the retained rows.
+        """
+
+        now = datetime.now(UTC)
+        summary = ChatMessage(
+            session_id=session_id,
+            sequence=sequence,
+            role="system",
+            kind="summary",
+            contents=summary_contents,
+            created_at=now,
+        )
+        try:
+            self._session.add(summary)
+            if summarized_message_ids:
+                await self._session.execute(
+                    update(ChatMessage)
+                    .where(ChatMessage.id.in_(list(summarized_message_ids)))
+                    .values(deleted_at=now)
+                )
+            await self._session.commit()
+        except Exception:
+            await self._session.rollback()
+            raise
+        return summary
+
+    async def next_sequence_near(
+        self,
+        session_id: UUID,
+        sequence: int,
+        *,
+        releasing_ids: Sequence[UUID] = (),
+    ) -> int:
+        """Return ``sequence`` if it is free, else the closest free value either side.
+
+        Only active rows reserve a slot: a soft-deleted row keeps its sequence value
+        but is not replayed, so its slot is safe to reuse. ``releasing_ids`` names
+        rows that are about to be soft-deleted in the same transaction, so their
+        slots count as free — otherwise a compaction could never place its summary
+        in the gap the summarized rows leave behind.
+        """
+
+        statement = select(ChatMessage.sequence).where(
+            ChatMessage.session_id == session_id,
+            ChatMessage.deleted_at.is_(None),
+        )
+        if releasing_ids:
+            statement = statement.where(ChatMessage.id.not_in(list(releasing_ids)))
+        occupied = set((await self._session.scalars(statement)).all())
+        candidate = sequence
+        while candidate in occupied:
+            candidate -= 1
+        if candidate < 1:
+            candidate = sequence
+            while candidate in occupied:
+                candidate += 1
+        return candidate
 
     async def get_history(
         self, session_id: UUID, limit: int
@@ -129,13 +217,19 @@ class ChatRepository:
 
         message_count = (
             select(func.count(ChatMessage.id))
-            .where(ChatMessage.session_id == ChatSession.session_id)
+            .where(
+                ChatMessage.session_id == ChatSession.session_id,
+                ChatMessage.deleted_at.is_(None),
+            )
             .correlate(ChatSession)
             .scalar_subquery()
         )
         latest_contents = (
             select(ChatMessage.contents)
-            .where(ChatMessage.session_id == ChatSession.session_id)
+            .where(
+                ChatMessage.session_id == ChatSession.session_id,
+                ChatMessage.deleted_at.is_(None),
+            )
             .order_by(ChatMessage.sequence.desc())
             .limit(1)
             .correlate(ChatSession)
@@ -183,15 +277,21 @@ class ChatRepository:
         assistant_contents: list[dict[str, Any]],
         assistant_message_id: UUID,
         trace_messages: Sequence[StoredMessageDraft] = (),
+        header_messages: Sequence[StoredHeaderMessage] = (),
         title: str | None = None,
         source: SessionSource = SessionSource.WEB,
         external_key: str | None = None,
         persona_id: UUID | None = None,
     ) -> ChatMessage:
-        """Atomically store one completed turn and return its final assistant message."""
+        """Atomically store one completed turn and return its final assistant message.
+
+        ``header_messages`` is the persona snapshot written for a brand-new session.
+        Only the transaction that actually creates the session row writes it, so two
+        concurrent first turns cannot duplicate the header.
+        """
 
         now = datetime.now(UTC)
-        upsert_session = (
+        insert_session = (
             postgresql_insert(ChatSession)
             .values(
                 session_id=session_id,
@@ -202,12 +302,25 @@ class ChatRepository:
                 created_at=now,
                 updated_at=now,
             )
-            .on_conflict_do_update(
-                index_elements=[ChatSession.session_id],
-                set_={"updated_at": now},
-            )
+            .on_conflict_do_nothing(index_elements=[ChatSession.session_id])
+            .returning(ChatSession.session_id)
+        )
+        touch_session = (
+            update(ChatSession)
+            .where(ChatSession.session_id == session_id)
+            .values(updated_at=now)
         )
 
+        header_rows = [
+            ChatMessage(
+                session_id=session_id,
+                role=header.role,
+                kind="persona",
+                contents=header.contents,
+                created_at=now,
+            )
+            for header in header_messages
+        ]
         user_message = ChatMessage(
             session_id=session_id,
             role="user",
@@ -232,8 +345,17 @@ class ChatRepository:
         )
 
         try:
-            await self._session.execute(upsert_session)
-            self._session.add_all([user_message, *trace_rows, assistant_message])
+            created = await self._session.scalar(insert_session)
+            if created is None:
+                await self._session.execute(touch_session)
+            self._session.add_all(
+                [
+                    *(header_rows if created is not None else []),
+                    user_message,
+                    *trace_rows,
+                    assistant_message,
+                ]
+            )
             await self._session.commit()
         except Exception:
             await self._session.rollback()

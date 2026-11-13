@@ -1,14 +1,16 @@
 """Chat service memory, title, and persistence tests."""
 
+from datetime import UTC, datetime
 from typing import cast
 from uuid import uuid4
 
 import pytest
 
+from app.entities.chat_message import ChatMessage, MessageKind
 from app.entities.chat_session import SessionSource
 from app.exceptions.chat import PersonaNotFoundError
 from app.prompts import TITLE_SYSTEM_PROMPT
-from app.repositories.chat_repository import ChatRepository
+from app.repositories.chat_repository import ChatRepository, StoredHeaderMessage
 from app.repositories.persona_repository import (
     PersonaMessageDraft,
     PersonaMessageMutation,
@@ -26,6 +28,13 @@ from tests.support import (
     visible_message_text,
 )
 
+_TOOL_CALL_PARTS = {
+    "type": "tool_call",
+    "id": "call-1",
+    "name": "search",
+    "args": {"query": "weather"},
+}
+
 
 def _image_part(url: str) -> ImageURLPart:
     return ImageURLPart(image_url=ImageURL(url=url))
@@ -36,7 +45,7 @@ def build_service(
     repository: FakeChatRepository,
     model: FakeChatModel,
     persona_repository: FakePersonaRepository | None = None,
-    context_limit: int = 20,
+    **setting_overrides: object,
 ) -> ChatService:
     persona_kwargs = (
         {}
@@ -46,7 +55,7 @@ def build_service(
     return ChatService(
         cast(ChatRepository, repository),
         model.as_base_chat_model(),
-        make_settings(chat_context_message_limit=context_limit),
+        make_settings(**setting_overrides),
         **persona_kwargs,
     )
 
@@ -145,10 +154,12 @@ async def test_image_part_reaches_model_and_is_persisted() -> None:
     assert repository.saved_exchanges[0][1][1] == image.model_dump(mode="json")
 
 
-async def test_context_limit_keeps_only_recent_messages() -> None:
+async def test_full_history_is_replayed() -> None:
+    """History is no longer truncated by a row-count window."""
+
     repository = FakeChatRepository()
     model = FakeChatModel()
-    service = build_service(repository=repository, model=model, context_limit=2)
+    service = build_service(repository=repository, model=model)
     session_id = uuid4()
 
     await service.send_message(session_id, text_parts("one"))
@@ -156,6 +167,8 @@ async def test_context_limit_keeps_only_recent_messages() -> None:
     await service.send_message(session_id, text_parts("three"))
 
     assert [visible_message_text(message) for message in model.last_messages] == [
+        "one",
+        model.response,
         "two",
         model.response,
         "three",
@@ -385,7 +398,8 @@ async def test_qq_session_with_database_persona_is_injected() -> None:
 
     await service.send_message(session_id, text_parts("hello"), source=SessionSource.QQ_GROUP)
 
-    assert visible_message_text(model.calls[-1][0]) == "You are Ada."
+    # The earlier exchange was written without a header, so history starts at user.
+    assert [message.type for message in model.calls[-1]] == ["human", "ai", "human"]
 
 
 async def test_qq_session_without_persona_has_no_system_message() -> None:
@@ -401,7 +415,9 @@ async def test_qq_session_without_persona_has_no_system_message() -> None:
     assert model.calls[-1][0].type == "human"
 
 
-async def test_persona_edits_are_read_on_the_next_message() -> None:
+async def test_persona_edits_do_not_change_an_existing_session() -> None:
+    """A persona is frozen into history when the session is created."""
+
     repository = FakeChatRepository()
     personas = FakePersonaRepository()
     persona = await _create_persona(personas)
@@ -426,10 +442,10 @@ async def test_persona_edits_are_read_on_the_next_message() -> None:
     )
     await service.send_message(session_id, text_parts("second"))
 
-    assert visible_message_text(model.calls[-1][0]) == "You are Ada, briefly."
+    assert visible_message_text(model.calls[-1][0]) == "You are Ada."
 
 
-async def test_deleted_persona_falls_back_to_no_system_message() -> None:
+async def test_deleting_a_persona_keeps_the_existing_session_header() -> None:
     repository = FakeChatRepository()
     personas = FakePersonaRepository()
     persona = await _create_persona(personas)
@@ -441,7 +457,7 @@ async def test_deleted_persona_falls_back_to_no_system_message() -> None:
     await personas.delete(persona.persona_id)
     await service.send_message(session_id, text_parts("second"))
 
-    assert model.calls[-1][0].type == "human"
+    assert visible_message_text(model.calls[-1][0]) == "You are Ada."
 
 
 async def test_unknown_persona_on_first_message_raises() -> None:
@@ -481,10 +497,11 @@ async def test_stream_injects_persona_and_persists_only_the_exchange() -> None:
         ("human", "hello"),
     ]
     assert repository.persona_ids[session_id] == persona.persona_id
-    assert len(repository.messages[session_id]) == 2
+    # The persona header and the exchange: 3 header rows + user + assistant.
+    assert len(repository.messages[session_id]) == 5
 
 
-async def test_presets_do_not_consume_the_history_limit() -> None:
+async def test_preset_dialogue_is_replayed_from_history_on_later_turns() -> None:
     repository = FakeChatRepository()
     personas = FakePersonaRepository()
     persona = await _create_persona(personas)
@@ -493,7 +510,6 @@ async def test_presets_do_not_consume_the_history_limit() -> None:
         repository=repository,
         model=model,
         persona_repository=personas,
-        context_limit=1,
     )
     session_id = uuid4()
 
@@ -503,13 +519,14 @@ async def test_presets_do_not_consume_the_history_limit() -> None:
     await service.send_message(session_id, text_parts("two"), source=SessionSource.QQ_C2C)
 
     chat_call = model.calls[-1]
-    assert visible_message_text(chat_call[0]) == "You are Ada."
-    assert [visible_message_text(message) for message in chat_call[1:3]] == [
+    assert [visible_message_text(message) for message in chat_call] == [
+        "You are Ada.",
         "Who are you?",
         "I am Ada.",
+        "one",
+        "answer",
+        "two",
     ]
-    assert chat_call[3].type == "ai"
-    assert visible_message_text(chat_call[4]) == "two"
 
 
 async def test_title_generation_excludes_persona_presets() -> None:
@@ -525,3 +542,150 @@ async def test_title_generation_excludes_persona_presets() -> None:
     title_call = model.calls[1]
     assert visible_message_text(title_call[0]) == TITLE_SYSTEM_PROMPT
     assert all("Who are you?" not in visible_message_text(message) for message in title_call)
+
+
+async def test_first_message_persists_the_persona_header_into_history() -> None:
+    repository = FakeChatRepository()
+    personas = FakePersonaRepository()
+    persona = await _create_persona(personas)
+    service = build_service(
+        repository=repository, model=FakeChatModel(), persona_repository=personas
+    )
+    session_id = uuid4()
+
+    await service.send_message(session_id, text_parts("hello"), persona_id=persona.persona_id)
+
+    stored = repository.messages[session_id]
+    assert [(message.role, message.kind) for message in stored] == [
+        ("system", "persona"),
+        ("user", "persona"),
+        ("assistant", "persona"),
+        ("user", "dialogue"),
+        ("assistant", "dialogue"),
+    ]
+    assert [plain_text_from_parts(message.contents) for message in stored[:3]] == [
+        "You are Ada.",
+        "Who are you?",
+        "I am Ada.",
+    ]
+
+
+async def test_persona_header_is_written_only_once() -> None:
+    repository = FakeChatRepository()
+    personas = FakePersonaRepository()
+    persona = await _create_persona(personas)
+    service = build_service(
+        repository=repository, model=FakeChatModel(), persona_repository=personas
+    )
+    session_id = uuid4()
+
+    await service.send_message(session_id, text_parts("first"), persona_id=persona.persona_id)
+    await service.send_message(session_id, text_parts("second"), persona_id=persona.persona_id)
+
+    stored = repository.messages[session_id]
+    assert sum(1 for message in stored if message.kind == "persona") == 3
+
+
+async def test_session_without_persona_persists_no_header() -> None:
+    repository = FakeChatRepository()
+    service = build_service(
+        repository=repository, model=FakeChatModel(), persona_repository=FakePersonaRepository()
+    )
+    session_id = uuid4()
+
+    await service.send_message(session_id, text_parts("hello"))
+
+    assert [message.kind for message in repository.messages[session_id]] == [
+        "dialogue",
+        "dialogue",
+    ]
+
+
+async def test_summary_row_survives_trimming_from_a_persona_only_header() -> None:
+    """A system-only persona header must not let trimming drop a later summary row."""
+
+    repository = FakeChatRepository()
+    model = FakeChatModel()
+    service = build_service(repository=repository, model=model)
+    session_id = uuid4()
+    now = datetime.now(UTC)
+
+    repository.messages[session_id] = [
+        ChatMessage(
+            id=uuid4(),
+            session_id=session_id,
+            role="system",
+            kind=MessageKind.PERSONA.value,
+            contents=[{"type": "text", "text": "You are Ada."}],
+            sequence=1,
+            created_at=now,
+        ),
+        ChatMessage(
+            id=uuid4(),
+            session_id=session_id,
+            role="system",
+            kind=MessageKind.SUMMARY.value,
+            contents=[
+                {"type": "text", "text": "<conversation_summary>old talk</conversation_summary>"}
+            ],
+            sequence=10,
+            created_at=now,
+        ),
+        ChatMessage(
+            id=uuid4(),
+            session_id=session_id,
+            role="assistant",
+            kind=MessageKind.DIALOGUE.value,
+            contents=[_TOOL_CALL_PARTS],
+            sequence=11,
+            created_at=now,
+        ),
+        ChatMessage(
+            id=uuid4(),
+            session_id=session_id,
+            role="user",
+            kind=MessageKind.DIALOGUE.value,
+            contents=text_parts("next question"),
+            sequence=12,
+            created_at=now,
+        ),
+    ]
+
+    await service.send_message(session_id, text_parts("hello"))
+
+    chat_call = next(
+        call for call in model.calls if call[0].text != TITLE_SYSTEM_PROMPT
+    )
+    rendered = [message.type for message in chat_call]
+    texts = [visible_message_text(message) for message in chat_call]
+    assert rendered == ["system", "system", "human", "human"]
+    assert texts[0] == "You are Ada."
+    assert "old talk" in texts[1]
+
+
+async def test_stored_system_row_is_replayed_as_a_system_message() -> None:
+    repository = FakeChatRepository()
+    model = FakeChatModel()
+    service = build_service(repository=repository, model=model)
+    session_id = uuid4()
+
+    await repository.save_exchange(
+        session_id=session_id,
+        user_contents=[{"type": "text", "text": "earlier"}],
+        assistant_contents=[{"type": "text", "text": "answer"}],
+        assistant_message_id=uuid4(),
+        header_messages=[
+            StoredHeaderMessage(role="system", contents=[{"type": "text", "text": "You are Ada."}])
+        ],
+        source=SessionSource.QQ_C2C,
+        external_key="app:user",
+    )
+
+    await service.send_message(session_id, text_parts("hello"), source=SessionSource.QQ_C2C)
+
+    assert [(message.type, visible_message_text(message)) for message in model.last_messages] == [
+        ("system", "You are Ada."),
+        ("human", "earlier"),
+        ("ai", "answer"),
+        ("human", "hello"),
+    ]

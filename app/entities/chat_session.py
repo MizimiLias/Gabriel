@@ -17,6 +17,8 @@ class SessionSource(StrEnum):
     WEB = "web"
     QQ_C2C = "qq_c2c"
     QQ_GROUP = "qq_group"
+    DINGTALK_C2C = "dingtalk_c2c"
+    DINGTALK_GROUP = "dingtalk_group"
 
 
 class ChatSession(Base):

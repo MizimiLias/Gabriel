@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.entities.chat_message import MessageRole
 from app.entities.chat_session import SessionSource
 from app.schemas.content import ContentPart, StoredContentPart, TextPart
 
@@ -35,7 +36,7 @@ class ChatMessageResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: UUID
-    role: Literal["user", "assistant", "tool"]
+    role: MessageRole
     contents: list[StoredContentPart]
     created_at: datetime
 

@@ -9,6 +9,7 @@ from httpx import ASGITransport, AsyncClient
 from app.configs.dependencies import get_app_timezone, get_chat_service
 from app.entities.chat_session import SessionSource
 from app.main import app
+from app.repositories.persona_repository import PersonaMessageDraft
 from app.services.chat_service import ChatService
 from tests.support import (
     FakeChatModel,
@@ -243,6 +244,46 @@ async def test_chat_persona_id_is_persisted_and_listed(
     item = next(row for row in sessions.json()["items"] if row["session_id"] == str(session_id))
     assert item["persona_id"] == str(persona.persona_id)
     assert item["persona_name"] == "Ada"
+
+
+async def test_persona_snapshot_rows_are_returned_in_history(
+    api_context: tuple[AsyncClient, FakeChatRepository, FakePersonaRepository],
+) -> None:
+    client, _repository, personas = api_context
+    persona = await personas.create(
+        name="Ada",
+        description=None,
+        system_prompt="You are Ada.",
+        messages=[
+            PersonaMessageDraft(role="user", content="Who are you?"),
+            PersonaMessageDraft(role="assistant", content="I am Ada."),
+        ],
+    )
+    session_id = uuid4()
+
+    await client.post(
+        "/api/chat",
+        json={
+            "session_id": str(session_id),
+            "contents": _text_parts("hello"),
+            "persona_id": str(persona.persona_id),
+        },
+    )
+
+    history = await client.get(f"/api/chat/sessions/{session_id}/messages")
+    assert [message["role"] for message in history.json()["messages"]] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    assert history.json()["messages"][0]["contents"] == [
+        {"type": "text", "text": "You are Ada."}
+    ]
+
+    sessions = await client.get("/api/chat/sessions")
+    assert sessions.json()["items"][0]["message_count"] == 5
 
 
 async def test_stream_unknown_persona_emits_error_event(api_client: AsyncClient) -> None:
