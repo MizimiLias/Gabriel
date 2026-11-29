@@ -10,6 +10,7 @@ from app.integrations.channel import (
     ChannelInboundMessage,
     ChatChannelHandler,
     SessionIdentity,
+    format_sender_line,
     resolve_session_id,
 )
 from app.prompts import TITLE_SYSTEM_PROMPT
@@ -183,3 +184,63 @@ async def test_handler_splits_a_long_reply_into_the_channel_limit() -> None:
 
     assert len(replies) == 2
     assert [sequence for _text, sequence in replies] == [1, 2]
+
+
+def _sender_message(*, sender_name: str | None, sender_id: str | None) -> ChannelInboundMessage:
+    async def reply(_content: str, _sequence: int) -> object:
+        return None
+
+    return ChannelInboundMessage(
+        source=SessionSource.QQ_GROUP,
+        event_id="event-1",
+        conversation_id="room-1",
+        text_parts=("hello",),
+        image_urls=(),
+        reply=reply,
+        sender_name=sender_name,
+        sender_id=sender_id,
+    )
+
+
+def test_format_sender_line_renders_name_and_id() -> None:
+    line = format_sender_line(
+        _sender_message(sender_name="Alice", sender_id="member-1"), id_label="openid"
+    )
+
+    assert line == "Sender: Alice (openid: member-1)"
+
+
+def test_format_sender_line_renders_name_only() -> None:
+    line = format_sender_line(_sender_message(sender_name="Alice", sender_id=None))
+
+    assert line == "Sender: Alice"
+
+
+def test_format_sender_line_renders_id_only() -> None:
+    line = format_sender_line(
+        _sender_message(sender_name=None, sender_id="member-1"), id_label="openid"
+    )
+
+    assert line == "Sender: openid member-1"
+
+
+def test_format_sender_line_returns_none_without_identity() -> None:
+    assert format_sender_line(_sender_message(sender_name=None, sender_id=None)) is None
+
+
+def test_format_sender_line_sanitizes_and_truncates_by_default() -> None:
+    line = format_sender_line(
+        _sender_message(sender_name="  <Alice>\n\tAdmin  ", sender_id="b" * 200),
+        id_label="openid",
+    )
+
+    assert line == f"Sender: Alice Admin (openid: {'b' * 127}…)"
+
+
+def test_format_sender_line_can_preserve_raw_values() -> None:
+    line = format_sender_line(
+        _sender_message(sender_name="<Alice>", sender_id="member-1"),
+        sanitize=False,
+    )
+
+    assert line == "Sender: <Alice> (id: member-1)"

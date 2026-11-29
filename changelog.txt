@@ -5,3 +5,4 @@
 3. persist the persona system prompt and preset dialogue as session header rows
 4. replay full history and compact it with an LLM summary past a token budget
 5. add a DingTalk Stream bot and extract the channel-neutral inbound pipeline
+6. add a Discord bot (DMs and guild mentions) and extract shared integration helpers

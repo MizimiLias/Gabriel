@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 from app.entities.chat_session import SessionSource
 from app.integrations.channel import ChannelInboundMessage
@@ -10,7 +11,12 @@ from app.integrations.dingtalk.handler import (
     to_channel_message,
 )
 from app.services.chat_service import ChatService
-from tests.support import FakeChatModel, FakeChatRepository, make_settings
+from tests.support import (
+    FakeChatModel,
+    FakeChatRepository,
+    make_settings,
+    reminder_text_from_parts,
+)
 
 
 class FakeText:
@@ -201,9 +207,7 @@ async def test_long_reply_is_sent_whole_not_split_at_the_qq_limit() -> None:
         async def mark_completed(self, source: SessionSource, event_id: str) -> None:
             return None
 
-        async def mark_failed(
-            self, source: SessionSource, event_id: str, error_type: str
-        ) -> None:
+        async def mark_failed(self, source: SessionSource, event_id: str, error_type: str) -> None:
             return None
 
     @asynccontextmanager
@@ -225,6 +229,64 @@ async def test_long_reply_is_sent_whole_not_split_at_the_qq_limit() -> None:
 
     assert [sequence for _text, sequence in replies] == [1]
     assert len(replies[0][0]) == 9_000
+
+
+async def test_group_sender_line_is_added_to_the_reminder() -> None:
+    captured: dict[str, object] = {}
+
+    class RecordingService:
+        async def send_message(
+            self, _session_id: object, contents: object, **_kwargs: object
+        ) -> object:
+            captured["contents"] = contents
+            return SimpleNamespace(
+                message=SimpleNamespace(contents=[{"type": "text", "text": "answer"}])
+            )
+
+    @asynccontextmanager
+    async def service_scope() -> AsyncIterator[RecordingService]:
+        yield RecordingService()
+
+    class _Store:
+        async def claim(self, source: SessionSource, event_id: str) -> bool:
+            return True
+
+        async def mark_completed(self, source: SessionSource, event_id: str) -> None:
+            return None
+
+        async def mark_failed(self, source: SessionSource, event_id: str, error_type: str) -> None:
+            return None
+
+    @asynccontextmanager
+    async def store_scope() -> AsyncIterator[_Store]:
+        yield _Store()
+
+    handler = DingTalkMessageHandler(
+        app_timezone="Asia/Shanghai",
+        service_scope=service_scope,  # type: ignore[arg-type]
+        event_store_scope=store_scope,
+    )
+    replies: list[tuple[str, int]] = []
+
+    async def reply(text: str, sequence: int) -> object:
+        replies.append((text, sequence))
+        return None
+
+    await handler.handle(
+        to_channel_message(
+            FakeChatbotMessage(
+                conversation_type="2",
+                conversation_id="cid-group",
+                sender_nick="Alice",
+                sender_id="sender-1",
+            ),
+            reply=reply,
+        )
+    )
+
+    contents = captured["contents"]
+    assert isinstance(contents, list)
+    assert "Sender: Alice (id: sender-1)" in reminder_text_from_parts(contents)
 
 
 def test_handler_identity_is_stable_and_source_scoped() -> None:

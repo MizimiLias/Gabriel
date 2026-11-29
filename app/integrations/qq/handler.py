@@ -7,13 +7,10 @@ from app.integrations.channel import (
     EventStoreScope,
     ServiceScope,
     SessionIdentity,
+    format_sender_line,
     resolve_session_id,
     split_reply,
 )
-from app.reminders import sanitize_reminder_field
-
-_MAX_SENDER_NAME_CHARS = 64
-_MAX_SENDER_ID_CHARS = 128
 
 QQ_REPLY_LIMITS = {
     SessionSource.QQ_C2C: 4,
@@ -43,29 +40,12 @@ def resolve_qq_session(
     )
 
 
-def _group_sender(
-    message: ChannelInboundMessage,
-) -> tuple[str | None, str | None]:
-    """Only group messages carry per-message sender attribution."""
-
-    if message.source != SessionSource.QQ_GROUP:
-        return None, None
-    return message.sender_name, message.sender_id
-
-
 def _qq_sender_line(message: ChannelInboundMessage) -> str | None:
     """Render QQ's group-only sender attribution line for the reminder block."""
 
-    sender_name, sender_id = _group_sender(message)
-    name = sanitize_reminder_field(sender_name, max_chars=_MAX_SENDER_NAME_CHARS)
-    identifier = sanitize_reminder_field(sender_id, max_chars=_MAX_SENDER_ID_CHARS)
-    if name and identifier:
-        return f"Sender: {name} (openid: {identifier})"
-    if name:
-        return f"Sender: {name}"
-    if identifier:
-        return f"Sender: openid {identifier}"
-    return None
+    if message.source != SessionSource.QQ_GROUP:
+        return None
+    return format_sender_line(message, id_label="openid")
 
 
 class QQMessageHandler(ChatChannelHandler):

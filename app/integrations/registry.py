@@ -21,4 +21,8 @@ def build_connector_manager(settings: Settings) -> ConnectorManager:
         from app.integrations.dingtalk.factory import build_dingtalk_connector
 
         connectors.append(build_dingtalk_connector(settings))
+    if settings.discord_bot_enabled:
+        from app.integrations.discord.factory import build_discord_connector
+
+        connectors.append(build_discord_connector(settings))
     return ConnectorManager(connectors)

@@ -20,6 +20,7 @@ def build_chat_model() -> BaseChatModel:
         temperature=settings.chat_temperature,
         timeout=settings.chat_timeout_seconds,
         max_retries=settings.chat_max_retries,
+        default_headers={"X-Opencode-Session":"Gabriel-Agent"}
     )
 
 

@@ -17,6 +17,7 @@ from app.integrations.channel import (
     ChatChannelHandler,
     ReplyFunction,
     SessionIdentity,
+    format_sender_line,
     resolve_session_id,
     split_reply,
 )
@@ -142,15 +143,10 @@ class DingTalkMessageHandler(ChatChannelHandler):
 
     def _sender_line(self, message: ChannelInboundMessage) -> str | None:
         # DingTalk already exposes a stable staff id; group attribution mirrors QQ.
+        # Raw values are preserved here; the shared reminder builder cleans the line.
         if message.source is not SessionSource.DINGTALK_GROUP:
             return None
-        if message.sender_name and message.sender_id:
-            return f"Sender: {message.sender_name} (id: {message.sender_id})"
-        if message.sender_name:
-            return f"Sender: {message.sender_name}"
-        if message.sender_id:
-            return f"Sender: id {message.sender_id}"
-        return None
+        return format_sender_line(message, sanitize=False)
 
     async def handle_chatbot_message(
         self,
@@ -165,9 +161,7 @@ class DingTalkMessageHandler(ChatChannelHandler):
             # The SDK's reply helper is blocking ``requests``; keep the loop free.
             return await asyncio.to_thread(chatbot.reply_text, text, message)
 
-        channel_message = to_channel_message(
-            message, reply=reply, mention_name=mention_name
-        )
+        channel_message = to_channel_message(message, reply=reply, mention_name=mention_name)
         await self.handle(channel_message)
 
 

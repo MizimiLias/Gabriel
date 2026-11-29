@@ -20,6 +20,7 @@ def _settings(**overrides: object) -> Settings:
         "chat_model": "test-model",
         "qq_bot_enabled": False,
         "dingtalk_bot_enabled": False,
+        "discord_bot_enabled": False,
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[arg-type]
@@ -55,6 +56,7 @@ def test_disabled_integrations_load_no_sdk() -> None:
         {
             "QQ_BOT_ENABLED": "false",
             "DINGTALK_BOT_ENABLED": "false",
+            "DISCORD_BOT_ENABLED": "false",
             "DB_PASSWORD": "test-password",
             "CHAT_BASE_URL": "https://example.invalid/v1",
             "CHAT_API_KEY": "test-key",
@@ -64,6 +66,7 @@ def test_disabled_integrations_load_no_sdk() -> None:
 
     assert "botpy" not in modules
     assert "dingtalk_stream" not in modules
+    assert "discord" not in modules
 
 
 def test_enabling_qq_imports_its_sdk_when_connectors_are_built() -> None:
@@ -73,6 +76,7 @@ def test_enabling_qq_imports_its_sdk_when_connectors_are_built() -> None:
             "QQ_BOT_APP_ID": "app",
             "QQ_BOT_APP_SECRET": "secret",
             "DINGTALK_BOT_ENABLED": "false",
+            "DISCORD_BOT_ENABLED": "false",
             "DB_PASSWORD": "test-password",
             "CHAT_BASE_URL": "https://example.invalid/v1",
             "CHAT_API_KEY": "test-key",
@@ -82,6 +86,7 @@ def test_enabling_qq_imports_its_sdk_when_connectors_are_built() -> None:
     )
 
     assert "botpy" in modules
+    assert "discord" not in modules
 
 
 def test_enabling_dingtalk_does_not_import_the_sdk_until_it_connects() -> None:
@@ -93,6 +98,7 @@ def test_enabling_dingtalk_does_not_import_the_sdk_until_it_connects() -> None:
             "DINGTALK_BOT_ENABLED": "true",
             "DINGTALK_BOT_CLIENT_ID": "client-id",
             "DINGTALK_BOT_CLIENT_SECRET": "client-secret",
+            "DISCORD_BOT_ENABLED": "false",
             "DB_PASSWORD": "test-password",
             "CHAT_BASE_URL": "https://example.invalid/v1",
             "CHAT_API_KEY": "test-key",
@@ -103,6 +109,27 @@ def test_enabling_dingtalk_does_not_import_the_sdk_until_it_connects() -> None:
 
     assert "dingtalk_stream" not in modules
     assert "botpy" not in modules
+    assert "discord" not in modules
+
+
+def test_enabling_discord_imports_its_sdk_when_connectors_are_built() -> None:
+    modules = _imported_modules(
+        {
+            "QQ_BOT_ENABLED": "false",
+            "DINGTALK_BOT_ENABLED": "false",
+            "DISCORD_BOT_ENABLED": "true",
+            "DISCORD_BOT_TOKEN": "token",
+            "DB_PASSWORD": "test-password",
+            "CHAT_BASE_URL": "https://example.invalid/v1",
+            "CHAT_API_KEY": "test-key",
+            "CHAT_MODEL": "test-model",
+        },
+        build=True,
+    )
+
+    assert "discord" in modules
+    assert "botpy" not in modules
+    assert "dingtalk_stream" not in modules
 
 
 def test_manager_has_no_connectors_when_everything_is_disabled() -> None:

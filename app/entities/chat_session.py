@@ -19,6 +19,8 @@ class SessionSource(StrEnum):
     QQ_GROUP = "qq_group"
     DINGTALK_C2C = "dingtalk_c2c"
     DINGTALK_GROUP = "dingtalk_group"
+    DISCORD_C2C = "discord_c2c"
+    DISCORD_GROUP = "discord_group"
 
 
 class ChatSession(Base):

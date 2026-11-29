@@ -15,7 +15,7 @@ import structlog
 
 from app.entities.chat_session import SessionSource
 from app.exceptions.chat import ChatUpstreamError
-from app.reminders import append_runtime_reminder
+from app.reminders import append_runtime_reminder, sanitize_reminder_field
 from app.schemas.content import (
     ContentPart,
     ImageURL,
@@ -79,6 +79,37 @@ class ChannelInboundMessage:
     reply: ReplyFunction
     sender_name: str | None = None
     sender_id: str | None = None
+
+
+def format_sender_line(
+    message: ChannelInboundMessage,
+    *,
+    id_label: str = "id",
+    sanitize: bool = True,
+    name_max_chars: int = 64,
+    id_max_chars: int = 128,
+) -> str | None:
+    """Render a channel's optional sender attribution line.
+
+    ``sanitize`` mirrors the two existing channel policies: QQ sanitizes and
+    truncates each field before formatting, while DingTalk passes raw values and
+    lets ``append_runtime_reminder`` clean the finished line.
+    """
+
+    if sanitize:
+        name = sanitize_reminder_field(message.sender_name, max_chars=name_max_chars)
+        identifier = sanitize_reminder_field(message.sender_id, max_chars=id_max_chars)
+    else:
+        name = message.sender_name if isinstance(message.sender_name, str) else ""
+        identifier = message.sender_id if isinstance(message.sender_id, str) else ""
+
+    if name and identifier:
+        return f"Sender: {name} ({id_label}: {identifier})"
+    if name:
+        return f"Sender: {name}"
+    if identifier:
+        return f"Sender: {id_label} {identifier}"
+    return None
 
 
 class ChatChannelHandler:
@@ -170,9 +201,7 @@ class ChatChannelHandler:
             session_id=str(identity.session_id),
         )
 
-    async def _dispatch(
-        self, message: ChannelInboundMessage, identity: SessionIdentity
-    ) -> None:
+    async def _dispatch(self, message: ChannelInboundMessage, identity: SessionIdentity) -> None:
         text_parts = tuple(text.strip() for text in message.text_parts if text.strip())
         image_urls = tuple(url.strip() for url in message.image_urls if url.strip())
         if not text_parts and not image_urls:
@@ -304,6 +333,7 @@ __all__ = [
     "ReplyFunction",
     "ServiceScope",
     "SessionIdentity",
+    "format_sender_line",
     "resolve_session_id",
     "split_reply",
 ]

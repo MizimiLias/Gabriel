@@ -171,7 +171,7 @@ any other message.
 There is no global system prompt. A session created without a persona has no
 header and no system message — only its persisted history and the new user
 message. That is the default for any channel that does not pass `persona_id`,
-including QQ and DingTalk.
+including QQ, DingTalk, and Discord.
 
 Manage personas:
 
@@ -298,18 +298,52 @@ because inbound events are claimed once in PostgreSQL.
 connection. The flag is read at startup only, so changing it requires a restart.
 Keep one worker per bot connection for the same reason as QQ.
 
-Both bots use the same channel-neutral pipeline: an adapter maps platform
+## Discord bot
+
+Gabriel connects to Discord through the official `discord.py` SDK using an
+outbound Gateway WebSocket, so no public callback URL is needed. The adapter
+handles only:
+
+- direct messages to the bot (one session per DM, `discord_c2c`), and
+- guild channel or thread messages that @mention the bot (one session per
+  channel or thread, `discord_group`).
+
+Plain channel messages, group DMs, bot authors, and webhooks are ignored. The
+privileged `message_content` intent is intentionally not requested; Discord
+still delivers content for DMs and for messages that mention the bot. The
+client also sends replies with `AllowedMentions.none()` so model output cannot
+ping users or `@everyone`.
+
+```dotenv
+DISCORD_BOT_ENABLED=true
+DISCORD_BOT_TOKEN=your-bot-token
+# Optional; applies to both REST and the Gateway, e.g. http://127.0.0.1:7897
+DISCORD_BOT_PROXY=
+DISCORD_MCP_ENABLED=false
+```
+
+The token comes from the Discord Developer Portal (Bot → Reset Token). Grant the
+bot at least View Channels and Send Messages; add Send Messages in Threads if
+threads should be supported. `DISCORD_BOT_ENABLED=false` imports no Discord SDK
+code and opens no connection. Changes to the flag require a restart. Keep
+exactly one Uvicorn worker while Discord is enabled. `discord.py` reconnects
+internally after transient Gateway failures, so the connector supervisor only
+logs fatal termination. Discord sessions are hidden from the default web
+session list, like QQ and DingTalk.
+
+All three bots use the same channel-neutral pipeline: an adapter maps platform
 payloads, the shared handler claims the event, appends the runtime reminder,
-calls the chat service once, and splits the reply. `QQ_MCP_ENABLED` and
-`DINGTALK_MCP_ENABLED` gate tool calling per public channel.
+calls the chat service once, and splits the reply. `QQ_MCP_ENABLED`,
+`DINGTALK_MCP_ENABLED`, and `DISCORD_MCP_ENABLED` gate tool calling per public
+channel.
 
 ## MCP tools
 
 Gabriel can call tools exposed by external MCP servers. Tools are discovered at
 startup with LangChain's `MCPAdapter` and injected into a `create_agent` loop, so
 the model can call them before producing its answer. Tools are global: every
-persona and channel (Web, QQ, and DingTalk) shares the same set, and the set is
-loaded once at startup, so restart the service after editing `mcp.json`.
+persona and channel (Web, QQ, DingTalk, and Discord) shares the same set, and
+the set is loaded once at startup, so restart the service after editing `mcp.json`.
 
 Servers are configured in `mcp.json` at the repository root:
 

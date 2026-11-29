@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from langchain_core.language_models import BaseChatModel
 
 from app.agents.runtime import ChatAgent
+from app.configs.agent import get_chat_agent
 from app.configs.database import SessionFactory
 from app.configs.llm import build_chat_model
 from app.configs.settings import get_settings
@@ -44,6 +45,12 @@ def build_service_scope(
             )
 
     return scope
+
+
+def build_channel_service_scope(*, mcp_enabled: bool) -> ServiceScope:
+    """Build one channel's chat service using the standard model and agent wiring."""
+
+    return build_service_scope(mcp_enabled=mcp_enabled, agent_factory=get_chat_agent)
 
 
 @asynccontextmanager
