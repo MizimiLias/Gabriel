@@ -2,8 +2,8 @@
 
 import pytest
 
+from app.domain.content import TextPart, is_system_reminder_text
 from app.reminders import append_runtime_reminder, sanitize_reminder_field
-from app.schemas.content import TextPart, is_system_reminder_text
 
 
 def _reminder_of(contents: object) -> str:

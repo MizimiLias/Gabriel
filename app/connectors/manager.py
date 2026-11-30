@@ -1,6 +1,7 @@
 """Task supervision for independently restartable connectors."""
 
 import asyncio
+import time
 from collections.abc import Sequence
 
 import structlog
@@ -50,6 +51,7 @@ class ConnectorManager:
     async def _supervise(self, connector: Connector) -> None:
         retry_seconds = _INITIAL_RETRY_SECONDS
         while not self._stopping:
+            started_at = time.monotonic()
             try:
                 logger.info("connector_starting", connector=connector.name)
                 await connector.run()
@@ -66,6 +68,8 @@ class ConnectorManager:
                     retry_in_seconds=retry_seconds,
                 )
 
+            if time.monotonic() - started_at >= retry_seconds:
+                retry_seconds = _INITIAL_RETRY_SECONDS
             try:
                 await asyncio.sleep(retry_seconds)
             except asyncio.CancelledError:

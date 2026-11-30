@@ -5,7 +5,7 @@ claiming, content assembly, the runtime reminder, the single chat-service call, 
 splitting, and status bookkeeping — is identical for every channel, so it lives here.
 """
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import ClassVar, Protocol
@@ -13,16 +13,19 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 import structlog
 
-from app.entities.chat_session import SessionSource
-from app.exceptions.chat import ChatUpstreamError
-from app.reminders import append_runtime_reminder, sanitize_reminder_field
-from app.schemas.content import (
+from app.domain.content import (
     ContentPart,
     ImageURL,
     ImageURLPart,
     TextPart,
+    parse_stored_parts,
     plain_text_from_parts,
+    validate_user_contents,
 )
+from app.domain.session import SessionSource
+from app.domain.turn import SessionBinding, TurnOptions
+from app.exceptions.chat import ChatUpstreamError
+from app.reminders import append_runtime_reminder, sanitize_reminder_field
 from app.services.chat_service import ChatService
 
 logger = structlog.get_logger(__name__)
@@ -31,7 +34,6 @@ _UNSUPPORTED_MESSAGE = "目前仅支持文本和图片消息。"
 _OVERSIZED_INPUT_MESSAGE = "消息过长，请缩短后再试。"  # noqa: RUF001
 _UPSTREAM_ERROR_MESSAGE = "Gabriel 暂时无法回复，请稍后再试。"  # noqa: RUF001
 
-_MAX_INPUT_CHARS = 32_000
 _MAX_REPLY_CHARS = 1_500
 _TRUNCATED_SUFFIX = "\n\n…（内容过长，已截断）"  # noqa: RUF001
 
@@ -57,6 +59,23 @@ def resolve_session_id(source: SessionSource, external_key: str) -> UUID:
     """Derive the stable session UUID for one conversation on one channel."""
 
     return uuid5(NAMESPACE_URL, f"gabriel:{source.value}:{external_key}")
+
+
+def image_urls(attachments: Iterable[object]) -> tuple[str, ...]:
+    """Extract accessible image URLs from SDK attachment objects."""
+
+    urls: list[str] = []
+    for attachment in attachments:
+        content_type = getattr(attachment, "content_type", None)
+        url = getattr(attachment, "url", None)
+        if (
+            isinstance(content_type, str)
+            and content_type.startswith("image/")
+            and isinstance(url, str)
+            and url.strip()
+        ):
+            urls.append(url.strip())
+    return tuple(urls)
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,23 +104,13 @@ def format_sender_line(
     message: ChannelInboundMessage,
     *,
     id_label: str = "id",
-    sanitize: bool = True,
     name_max_chars: int = 64,
     id_max_chars: int = 128,
 ) -> str | None:
-    """Render a channel's optional sender attribution line.
+    """Render a channel's optional sender attribution line."""
 
-    ``sanitize`` mirrors the two existing channel policies: QQ sanitizes and
-    truncates each field before formatting, while DingTalk passes raw values and
-    lets ``append_runtime_reminder`` clean the finished line.
-    """
-
-    if sanitize:
-        name = sanitize_reminder_field(message.sender_name, max_chars=name_max_chars)
-        identifier = sanitize_reminder_field(message.sender_id, max_chars=id_max_chars)
-    else:
-        name = message.sender_name if isinstance(message.sender_name, str) else ""
-        identifier = message.sender_id if isinstance(message.sender_id, str) else ""
+    name = sanitize_reminder_field(message.sender_name, max_chars=name_max_chars)
+    identifier = sanitize_reminder_field(message.sender_id, max_chars=id_max_chars)
 
     if name and identifier:
         return f"Sender: {name} ({id_label}: {identifier})"
@@ -136,10 +145,12 @@ class ChatChannelHandler:
         app_timezone: str,
         service_scope: ServiceScope,
         event_store_scope: EventStoreScope,
+        turn_options: TurnOptions,
     ) -> None:
         self._app_timezone = app_timezone
         self._service_scope = service_scope
         self._event_store_scope = event_store_scope
+        self._turn_options = turn_options
 
     # --- subclass hooks -------------------------------------------------
 
@@ -171,7 +182,14 @@ class ChatChannelHandler:
             )
             return
 
-        identity = await self._resolve_identity(message)
+        try:
+            identity = await self._resolve_identity(message)
+        except Exception as exc:
+            self._log_exception("message_identity_failed", message, error=exc)
+            await self._reply_or_log(message, self.upstream_error_message)
+            await self._mark_failed(message, type(exc).__name__)
+            return
+
         try:
             await self._dispatch(message, identity)
         except ChatUpstreamError as exc:
@@ -207,12 +225,14 @@ class ChatChannelHandler:
         if not text_parts and not image_urls:
             await self._reply(message, self.unsupported_message)
             return
-        if sum(len(text) for text in text_parts) > _MAX_INPUT_CHARS:
-            await self._reply(message, self.oversized_message)
-            return
 
         parts: list[ContentPart] = [TextPart(text=text) for text in text_parts]
         parts.extend(ImageURLPart(image_url=ImageURL(url=url)) for url in image_urls)
+        try:
+            validate_user_contents(parts)
+        except ValueError:
+            await self._reply(message, self.oversized_message)
+            return
         sender_line = self._sender_line(message)
         contents = append_runtime_reminder(
             parts,
@@ -223,11 +243,11 @@ class ChatChannelHandler:
             reply = await service.send_message(
                 identity.session_id,
                 contents,
-                source=message.source,
-                external_key=identity.external_key,
+                options=self._turn_options,
+                binding=SessionBinding(source=message.source, external_key=identity.external_key),
             )
-        reply_text = plain_text_from_parts(reply.message.contents)
-        limit = self.reply_limits.get(message.source, 1)
+        reply_text = plain_text_from_parts(parse_stored_parts(reply.message.contents))
+        limit = self.reply_limits[message.source]
         for sequence, part in enumerate(
             split_reply(reply_text, limit, max_chars=self.reply_chunk_chars), start=1
         ):

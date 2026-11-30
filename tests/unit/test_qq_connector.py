@@ -8,6 +8,7 @@ import botpy
 import pytest
 from botpy.message import C2CMessage, GroupMessage
 
+from app.integrations.channel import image_urls
 from app.integrations.qq.connector import QQBotClient
 
 
@@ -68,4 +69,4 @@ def test_image_urls_filters_non_image_attachments() -> None:
         SimpleNamespace(content_type=None, url="https://example.com/unknown"),
     ]
 
-    assert QQBotClient._image_urls(attachments) == ("https://example.com/a.png",)
+    assert image_urls(attachments) == ("https://example.com/a.png",)

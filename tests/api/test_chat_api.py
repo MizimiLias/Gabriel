@@ -7,7 +7,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.configs.dependencies import get_app_timezone, get_chat_service
-from app.entities.chat_session import SessionSource
+from app.domain.session import SessionSource
 from app.main import app
 from app.repositories.persona_repository import PersonaMessageDraft
 from app.services.chat_service import ChatService
@@ -179,7 +179,7 @@ async def test_stream_event_order(
 async def test_health_live() -> None:
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/health/live")
+        response = await client.get("/api/health/live")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
 
@@ -278,9 +278,7 @@ async def test_persona_snapshot_rows_are_returned_in_history(
         "user",
         "assistant",
     ]
-    assert history.json()["messages"][0]["contents"] == [
-        {"type": "text", "text": "You are Ada."}
-    ]
+    assert history.json()["messages"][0]["contents"] == [{"type": "text", "text": "You are Ada."}]
 
     sessions = await client.get("/api/chat/sessions")
     assert sessions.json()["items"][0]["message_count"] == 5

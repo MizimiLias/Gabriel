@@ -9,15 +9,15 @@ import pytest
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.entities.chat_session import SessionSource
+from app.domain.session import SessionSource
 from app.entities.inbound_event import InboundEvent
 from app.exceptions.chat import ChatSessionNotFoundError
 from app.repositories.chat_repository import (
     ChatRepository,
-    InboundEventRepository,
     StoredHeaderMessage,
     StoredMessageDraft,
 )
+from app.repositories.inbound_event_repository import InboundEventRepository
 from app.repositories.persona_repository import PersonaRepository
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
@@ -71,7 +71,9 @@ async def test_save_load_list_rename_and_delete_exchange(db_session: AsyncSessio
 
     renamed = await repository.update_session_title(session_id, "Renamed")
     assert renamed.title == "Renamed"
-    assert await repository.get_session_title(session_id) == "Renamed"
+    meta = await repository.get_session_meta(session_id)
+    assert meta is not None
+    assert meta.title == "Renamed"
 
     await repository.delete_session(session_id)
     with pytest.raises(ChatSessionNotFoundError):
@@ -165,7 +167,9 @@ async def test_session_without_title_round_trips(db_session: AsyncSession) -> No
     title, history = await repository.get_history(session_id, 50)
     assert title is None
     assert [message.role for message in history] == ["user", "assistant"]
-    assert await repository.get_session_title(session_id) is None
+    meta = await repository.get_session_meta(session_id)
+    assert meta is not None
+    assert meta.title is None
 
     sessions = await repository.list_sessions(SessionSource.QQ_GROUP)
     row = next(item for item in sessions if item.session_id == session_id)
@@ -222,7 +226,6 @@ async def test_persona_is_persisted_only_when_session_is_created(
     meta = await repository.get_session_meta(session_id)
     assert meta is not None
     assert meta.persona_id == first.persona_id
-    assert meta.source is SessionSource.WEB
 
     await repository.save_exchange(
         session_id=session_id,
@@ -317,133 +320,6 @@ async def test_soft_deleted_messages_are_excluded_from_reads(db_session: AsyncSe
         summaries = await repository.list_sessions(SessionSource.WEB)
         summary = next(row for row in summaries if row.session_id == session_id)
         assert summary.message_count == len(rows) - 1
-    finally:
-        await repository.delete_session(session_id)
-
-
-async def test_compact_session_places_summary_before_retained_rows(
-    db_session: AsyncSession,
-) -> None:
-    repository = ChatRepository(db_session)
-    session_id = uuid4()
-
-    try:
-        for index in range(4):
-            await repository.save_exchange(
-                session_id=session_id,
-                user_contents=_text_parts(f"turn {index}"),
-                assistant_contents=_text_parts(f"answer {index}"),
-                assistant_message_id=uuid4(),
-            )
-
-        rows = await repository.get_all_messages(session_id)
-        summarize = rows[:2]
-        retained = rows[2:]
-        sequence = await repository.next_sequence_near(session_id, retained[0].sequence - 1)
-
-        await repository.compact_session(
-            session_id,
-            summarized_message_ids=[row.id for row in summarize],
-            summary_contents=_text_parts("Summary of the first turns."),
-            sequence=sequence,
-        )
-
-        active = await repository.get_all_messages(session_id)
-        assert [row.role for row in active] == [
-            "system",
-            "user",
-            "assistant",
-            "user",
-            "assistant",
-            "user",
-            "assistant",
-        ]
-        assert active[0].kind == "summary"
-        assert active[1].id == retained[0].id
-
-        # A later turn must still append after the retained rows, not before the summary.
-        await repository.save_exchange(
-            session_id=session_id,
-            user_contents=_text_parts("later"),
-            assistant_contents=_text_parts("later answer"),
-            assistant_message_id=uuid4(),
-        )
-        active = await repository.get_all_messages(session_id)
-        assert active[0].kind == "summary"
-        assert active[-1].role == "assistant"
-    finally:
-        await repository.delete_session(session_id)
-
-
-async def test_compact_session_never_places_the_summary_before_the_persona_header(
-    db_session: AsyncSession,
-) -> None:
-    repository = ChatRepository(db_session)
-    session_id = uuid4()
-    header = [
-        StoredHeaderMessage(role="system", contents=_text_parts("You are Ada.")),
-        StoredHeaderMessage(role="user", contents=_text_parts("Who are you?")),
-        StoredHeaderMessage(role="assistant", contents=_text_parts("I am Ada.")),
-    ]
-
-    try:
-        await repository.save_exchange(
-            session_id=session_id,
-            user_contents=_text_parts("hello"),
-            assistant_contents=_text_parts("hi"),
-            assistant_message_id=uuid4(),
-            header_messages=header,
-        )
-        for index in range(4):
-            await repository.save_exchange(
-                session_id=session_id,
-                user_contents=_text_parts(f"turn {index}"),
-                assistant_contents=_text_parts(f"answer {index}"),
-                assistant_message_id=uuid4(),
-            )
-
-        rows = await repository.get_all_messages(session_id)
-        persona = [row for row in rows if row.kind == "persona"]
-        dialogue = [row for row in rows if row.kind != "persona"]
-        summarize = dialogue[:-2]
-        retained_dialogue = dialogue[-2:]
-
-        anchor = min(row.sequence for row in retained_dialogue) - 1
-        sequence = await repository.next_sequence_near(
-            session_id, anchor, releasing_ids=[row.id for row in summarize]
-        )
-        await repository.compact_session(
-            session_id,
-            summarized_message_ids=[row.id for row in summarize],
-            summary_contents=_text_parts("Summary."),
-            sequence=sequence,
-        )
-
-        active = await repository.get_all_messages(session_id)
-        assert [row.kind for row in active[:3]] == ["persona", "persona", "persona"]
-        assert active[3].kind == "summary"
-        assert active[3].sequence > persona[-1].sequence
-        assert active[3].sequence < min(row.sequence for row in retained_dialogue)
-    finally:
-        await repository.delete_session(session_id)
-
-
-async def test_compact_session_accepts_an_unused_sequence(db_session: AsyncSession) -> None:
-    repository = ChatRepository(db_session)
-    session_id = uuid4()
-
-    try:
-        await repository.save_exchange(
-            session_id=session_id,
-            user_contents=_text_parts("only"),
-            assistant_contents=_text_parts("answer"),
-            assistant_message_id=uuid4(),
-        )
-        rows = await repository.get_all_messages(session_id)
-        free_sequence = rows[0].sequence - 1
-        resolved = await repository.next_sequence_near(session_id, free_sequence)
-
-        assert resolved == free_sequence
     finally:
         await repository.delete_session(session_id)
 

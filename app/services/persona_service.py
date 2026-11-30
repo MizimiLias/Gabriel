@@ -1,16 +1,9 @@
-"""Persona orchestration and validation."""
+"""Persona orchestration."""
 
 from collections.abc import Sequence
 from uuid import UUID
 
-from app.exceptions.chat import PersonaNotFoundError, PersonaValidationError
-from app.personas import (
-    MAX_PERSONA_MESSAGE_LENGTH,
-    MAX_PERSONA_MESSAGES,
-    MAX_PERSONA_NAME_LENGTH,
-    MAX_PERSONA_PRESET_TOTAL_LENGTH,
-    MAX_PERSONA_SYSTEM_PROMPT_LENGTH,
-)
+from app.exceptions.chat import PersonaNotFoundError
 from app.repositories.persona_repository import (
     PersonaMessageDraft,
     PersonaMessageMutation,
@@ -34,9 +27,8 @@ class PersonaService:
         system_prompt: str,
         messages: Sequence[PersonaMessageDraft],
     ) -> PersonaRecord:
-        """Create a persona after validating its limits."""
+        """Create a persona."""
 
-        _validate(name=name, system_prompt=system_prompt, messages=messages)
         return await self._repository.create(
             name=name,
             description=description,
@@ -68,7 +60,6 @@ class PersonaService:
     ) -> PersonaRecord:
         """Atomically update metadata and synchronize preset dialogue."""
 
-        _validate(name=name, system_prompt=system_prompt, messages=messages)
         return await self._repository.update_with_messages(
             persona_id,
             name=name,
@@ -81,50 +72,3 @@ class PersonaService:
         """Delete a persona and let the database clear references."""
 
         await self._repository.delete(persona_id)
-
-
-def _validate(
-    *,
-    name: str,
-    system_prompt: str,
-    messages: Sequence[PersonaMessageDraft | PersonaMessageMutation],
-) -> None:
-    if not name.strip():
-        raise PersonaValidationError("A persona name is required.")
-    if len(name) > MAX_PERSONA_NAME_LENGTH:
-        raise PersonaValidationError(
-            f"A persona name cannot exceed {MAX_PERSONA_NAME_LENGTH} characters."
-        )
-    if not system_prompt.strip():
-        raise PersonaValidationError("A persona system prompt is required.")
-    if len(system_prompt) > MAX_PERSONA_SYSTEM_PROMPT_LENGTH:
-        raise PersonaValidationError(
-            f"A persona system prompt cannot exceed {MAX_PERSONA_SYSTEM_PROMPT_LENGTH} characters."
-        )
-    _validate_messages(messages)
-
-
-def _validate_messages(
-    messages: Sequence[PersonaMessageDraft | PersonaMessageMutation],
-) -> None:
-    if len(messages) > MAX_PERSONA_MESSAGES:
-        raise PersonaValidationError(
-            f"A persona cannot have more than {MAX_PERSONA_MESSAGES} preset messages."
-        )
-
-    total = 0
-    for message in messages:
-        if message.role not in ("user", "assistant"):
-            raise PersonaValidationError("Preset messages must be user or assistant messages.")
-        if not message.content.strip():
-            raise PersonaValidationError("Preset message content cannot be empty.")
-        if len(message.content) > MAX_PERSONA_MESSAGE_LENGTH:
-            raise PersonaValidationError(
-                f"A preset message cannot exceed {MAX_PERSONA_MESSAGE_LENGTH} characters."
-            )
-        total += len(message.content)
-
-    if total > MAX_PERSONA_PRESET_TOTAL_LENGTH:
-        raise PersonaValidationError(
-            f"Preset dialogue cannot exceed {MAX_PERSONA_PRESET_TOTAL_LENGTH} characters in total."
-        )

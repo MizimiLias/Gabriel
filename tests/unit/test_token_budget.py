@@ -1,6 +1,5 @@
 """Token estimation tests for the context budget."""
 
-from app.schemas.content import TextPart
 from app.token_budget import count_message_tokens, count_text_tokens
 
 
@@ -44,12 +43,3 @@ def test_count_message_tokens_counts_image_parts() -> None:
     contents = [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]
 
     assert count_message_tokens("user", contents) >= 0
-
-
-def test_count_message_tokens_accepts_validated_content_parts() -> None:
-    """Repositories may hand back parsed part models instead of raw JSONB dicts."""
-
-    dict_estimate = count_message_tokens("user", [{"type": "text", "text": "hello"}])
-    model_estimate = count_message_tokens("user", [TextPart(text="hello")])
-
-    assert model_estimate == dict_estimate

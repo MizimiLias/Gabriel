@@ -1,12 +1,13 @@
-"""Multimodal chat content parts shared by the API and persistence layers."""
+"""Multimodal chat content parts shared by the API, domain, and persistence layers."""
 
 import re
 from collections.abc import Sequence
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
-from langchain_core.messages import AIMessage, ToolMessage
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
+
+MAX_INPUT_TEXT_CHARS = 32_000
 
 SYSTEM_REMINDER_PREFIX = "<system_reminder>"
 SYSTEM_REMINDER_SUFFIX = "</system_reminder>"
@@ -21,7 +22,7 @@ class TextPart(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     type: Literal["text"] = "text"
-    text: str = Field(min_length=1, max_length=32_000)
+    text: str = Field(min_length=1)
 
 
 class ImageURL(BaseModel):
@@ -57,8 +58,8 @@ class ToolCallPart(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["tool_call"] = "tool_call"
-    id: str
-    name: str
+    id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
     args: dict[str, Any]
 
 
@@ -68,7 +69,7 @@ class ToolResultPart(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["tool_result"] = "tool_result"
-    tool_call_id: str
+    tool_call_id: str = Field(min_length=1)
     name: str
     content: str
     is_error: bool = False
@@ -80,21 +81,7 @@ type StoredContentPart = Annotated[
     Field(discriminator="type"),
 ]
 
-_CONTENT_PARTS_ADAPTER = TypeAdapter(list[ContentPart])
 _STORED_PARTS_ADAPTER = TypeAdapter(list[StoredContentPart])
-
-
-def parse_content_parts(value: object) -> list[ContentPart]:
-    """Validate and normalize API-provided content parts.
-
-    Args:
-        value: Raw JSON-compatible content parts.
-
-    Returns:
-        Validated content parts.
-    """
-
-    return _CONTENT_PARTS_ADAPTER.validate_python(value)
 
 
 def parse_stored_parts(value: object) -> list[StoredContentPart]:
@@ -109,16 +96,59 @@ def dump_content_parts(parts: Sequence[StoredContentPart]) -> list[dict[str, Any
     return [part.model_dump(mode="json") for part in parts]
 
 
-def content_parts_for_model(
-    parts: Sequence[StoredContentPart | dict[str, Any]],
-) -> list[str | dict[Any, Any]]:
-    """Convert stored text/image parts to the content array accepted by LangChain/OpenAI."""
+def validate_user_contents(contents: Sequence[ContentPart]) -> None:
+    """Reject an inbound turn whose text exceeds the shared input budget."""
 
-    return [
-        part.model_dump(mode="json")
-        for part in parse_stored_parts(list(parts))
-        if isinstance(part, (TextPart, ImageURLPart))
-    ]
+    total = sum(len(part.text) for part in contents if isinstance(part, TextPart))
+    if total > MAX_INPUT_TEXT_CHARS:
+        raise ValueError(f"Text parts exceed the {MAX_INPUT_TEXT_CHARS} character limit.")
+
+
+def validate_message_parts(role: str, parts: Sequence[StoredContentPart]) -> None:
+    """Enforce the role/part combinations that may be persisted."""
+
+    if not parts:
+        raise ValueError("A persisted message requires at least one content part.")
+
+    role_value = str(role)
+    calls = [part for part in parts if isinstance(part, ToolCallPart)]
+    results = [part for part in parts if isinstance(part, ToolResultPart)]
+
+    if role_value in {"system", "user"}:
+        if calls or results:
+            raise ValueError(f"A {role_value} message cannot contain tool parts.")
+        return
+    if role_value == "assistant":
+        if results:
+            raise ValueError("An assistant message cannot contain tool results.")
+        call_ids = [call.id for call in calls]
+        if len(call_ids) != len(set(call_ids)):
+            raise ValueError("An assistant message cannot repeat a tool call id.")
+        return
+    if role_value == "tool":
+        if len(parts) != 1 or not isinstance(parts[0], ToolResultPart):
+            raise ValueError("A tool message must contain exactly one tool result part.")
+        return
+    raise ValueError(f"Unsupported message role: {role_value}")
+
+
+def validate_tool_pairing(rows: Sequence[tuple[str, Sequence[StoredContentPart]]]) -> None:
+    """Require every tool result to answer a preceding assistant tool call."""
+
+    pending: set[str] = set()
+    for role, parts in rows:
+        role_value = str(role)
+        if role_value == "assistant":
+            pending.update(part.id for part in parts if isinstance(part, ToolCallPart))
+        elif role_value == "tool":
+            for part in parts:
+                if not isinstance(part, ToolResultPart):
+                    continue
+                if part.tool_call_id not in pending:
+                    raise ValueError(f"Tool result {part.tool_call_id} has no preceding tool call.")
+                pending.discard(part.tool_call_id)
+    if pending:
+        raise ValueError(f"Tool calls have no results: {sorted(pending)}")
 
 
 def is_system_reminder_text(value: str) -> bool:
@@ -128,14 +158,14 @@ def is_system_reminder_text(value: str) -> bool:
 
 
 def plain_text_from_parts(
-    parts: Sequence[StoredContentPart | dict[str, Any]],
+    parts: Sequence[StoredContentPart],
     *,
     include_system_reminders: bool = False,
 ) -> str:
-    """Extract text blocks from content parts in their stored order.
+    """Extract text blocks from parsed content parts in their stored order.
 
     Args:
-        parts: Stored or API-provided content parts.
+        parts: Parsed content parts.
         include_system_reminders: Whether runtime reminder blocks should be included.
 
     Returns:
@@ -143,7 +173,7 @@ def plain_text_from_parts(
     """
 
     texts: list[str] = []
-    for part in parse_stored_parts(list(parts)):
+    for part in parts:
         if not isinstance(part, TextPart):
             continue
         if not include_system_reminders and is_system_reminder_text(part.text):
@@ -153,14 +183,13 @@ def plain_text_from_parts(
     return "\n\n".join(texts)
 
 
-def preview_text_from_parts(parts: Sequence[StoredContentPart | dict[str, Any]]) -> str:
+def preview_text_from_parts(parts: Sequence[StoredContentPart]) -> str:
     """Return a concise text preview, falling back to an image marker."""
 
-    parsed = parse_stored_parts(list(parts))
-    text = plain_text_from_parts(parsed)
+    text = plain_text_from_parts(parts)
     if text:
         return text
-    if any(isinstance(part, ImageURLPart) for part in parsed):
+    if any(isinstance(part, ImageURLPart) for part in parts):
         return "[Image]"
     return ""
 
@@ -169,26 +198,3 @@ def assistant_text_parts(text: str) -> list[ContentPart]:
     """Build the normal single-text-part representation of an assistant reply."""
 
     return [TextPart(text=text)]
-
-
-def parts_from_trace_message(message: AIMessage | ToolMessage) -> list[StoredContentPart]:
-    """Convert one intermediate agent message into persisted content parts."""
-
-    if isinstance(message, ToolMessage):
-        return [
-            ToolResultPart(
-                tool_call_id=message.tool_call_id,
-                name=message.name or "",
-                content=message.text,
-                is_error=getattr(message, "status", None) == "error",
-            )
-        ]
-
-    parts: list[StoredContentPart] = []
-    if message.text:
-        parts.append(TextPart(text=message.text))
-    parts.extend(
-        ToolCallPart(id=call["id"] or "", name=call["name"], args=call["args"])
-        for call in message.tool_calls
-    )
-    return parts

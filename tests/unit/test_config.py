@@ -95,7 +95,6 @@ def test_discord_enabled_accepts_complete_configuration() -> None:
 
     assert settings.discord_bot_token is not None
     assert settings.discord_bot_token.get_secret_value() == "token"
-    assert settings.discord_mcp_enabled is True
 
 
 @pytest.mark.parametrize("proxy", ["", "   "])

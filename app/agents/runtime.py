@@ -117,58 +117,54 @@ class LangChainChatAgent:
 
         final = produced[-1]
         text = final.text if isinstance(final, AIMessage) else ""
+        # Keep a trailing tool-calling AIMessage in the trace so the caller can
+        # persist the unfinished calls (and their synthetic error results).
+        cutoff = (
+            len(produced)
+            if isinstance(final, AIMessage) and final.tool_calls
+            else len(produced) - 1
+        )
         trace = [
-            message for message in produced[:-1] if isinstance(message, (AIMessage, ToolMessage))
+            message
+            for message in produced[:cutoff]
+            if isinstance(message, (AIMessage, ToolMessage))
         ]
         return AgentResult(text=text, trace=trace)
 
     async def stream(self, messages: list[BaseMessage]) -> AsyncIterator[AgentEvent]:
         """Run one turn and emit text, reasoning, and tool events as they complete."""
 
-        async for item in self._graph.astream(
+        async for mode, payload in self._graph.astream(
             {"messages": messages},
             stream_mode=["messages", "updates"],
         ):
-            mode, payload = _normalise_stream_item(item)
             if mode == "messages":
-                message_event = _message_event(payload)
-                if message_event is not None:
+                for message_event in _message_events(payload):
                     yield message_event
             elif mode == "updates":
                 for update_event in _update_events(payload):
                     yield update_event
             else:
-                raise RuntimeError(f"Unexpected agent stream payload: {item!r}")
+                raise RuntimeError(f"Unexpected agent stream mode: {mode!r}")
 
 
-def _normalise_stream_item(item: object) -> tuple[str, Any]:
-    """Accept both the v1 ``(mode, payload)`` tuple and the v2 dict shape."""
-
-    if isinstance(item, tuple) and len(item) == 2:
-        mode, payload = item
-        if isinstance(mode, str):
-            return mode, payload
-    if isinstance(item, dict) and "type" in item and "data" in item:
-        return str(item["type"]), item["data"]
-    raise RuntimeError(f"Unexpected agent stream payload: {item!r}")
-
-
-def _message_event(payload: Any) -> AgentToken | AgentReasoning | None:
+def _message_events(payload: Any) -> list[AgentEvent]:
     """Convert a ``messages`` stream payload produced by the model node."""
 
     if not isinstance(payload, tuple) or len(payload) != 2:
         raise RuntimeError(f"Unexpected agent message payload: {payload!r}")
     chunk, metadata = payload
     if not isinstance(metadata, dict) or metadata.get("langgraph_node") != "model":
-        return None
+        return []
 
+    events: list[AgentEvent] = []
     reasoning = extract_reasoning_delta(chunk)
     if reasoning:
-        return AgentReasoning(delta=reasoning)
+        events.append(AgentReasoning(delta=reasoning))
     text = getattr(chunk, "text", "")
     if text:
-        return AgentToken(delta=text)
-    return None
+        events.append(AgentToken(delta=text))
+    return events
 
 
 def _update_events(payload: Any) -> list[AgentToolCalls | AgentToolResult]:
@@ -190,7 +186,7 @@ def _update_events(payload: Any) -> list[AgentToolCalls | AgentToolResult]:
                         tool_call_id=message.tool_call_id,
                         name=message.name or "",
                         content=message.text,
-                        is_error=getattr(message, "status", None) == "error",
+                        is_error=message.status == "error",
                     )
                 )
     return events

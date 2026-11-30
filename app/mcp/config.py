@@ -47,7 +47,7 @@ class MCPServerConfig(BaseModel):
 class MCPFileConfig(BaseModel):
     """The top-level mcp.json document."""
 
-    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+    model_config = ConfigDict(extra="ignore")
 
     mcp_servers: dict[str, MCPServerConfig] = Field(
         alias="mcpServers",

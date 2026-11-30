@@ -142,6 +142,9 @@ replaces are soft-deleted (`deleted_at` is set, so they can be recovered).
 - The persona header (`kind = 'persona'`) is never summarized away.
 - `CHAT_COMPACTION_KEEP_MESSAGES` (default 20) rows stay verbatim after a
   compaction.
+- Each message stores a `token_count` computed at write time; migration `0011`
+  truncates existing `chat_messages` because the stored count cannot be derived
+  without replaying the tokenizer.
 - Token counts come from `tiktoken`'s `cl100k_base` encoding, which is an
   estimate for non-OpenAI providers; leave headroom.
 - Set `CHAT_MODEL_CONTEXT_TOKENS` to your provider's real context window. The
@@ -286,7 +289,6 @@ is supported instead of downloading them.
 DINGTALK_BOT_ENABLED=true
 DINGTALK_BOT_CLIENT_ID=your-client-id
 DINGTALK_BOT_CLIENT_SECRET=your-client-secret
-DINGTALK_MCP_ENABLED=false
 ```
 
 The values come from the DingTalk developer console (robot app's Client ID and
@@ -319,7 +321,6 @@ DISCORD_BOT_ENABLED=true
 DISCORD_BOT_TOKEN=your-bot-token
 # Optional; applies to both REST and the Gateway, e.g. http://127.0.0.1:7897
 DISCORD_BOT_PROXY=
-DISCORD_MCP_ENABLED=false
 ```
 
 The token comes from the Discord Developer Portal (Bot → Reset Token). Grant the
@@ -333,9 +334,8 @@ session list, like QQ and DingTalk.
 
 All three bots use the same channel-neutral pipeline: an adapter maps platform
 payloads, the shared handler claims the event, appends the runtime reminder,
-calls the chat service once, and splits the reply. `QQ_MCP_ENABLED`,
-`DINGTALK_MCP_ENABLED`, and `DISCORD_MCP_ENABLED` gate tool calling per public
-channel.
+calls the chat service once, and splits the reply. Tool calling is controlled by
+the single global `MCP_ENABLED` setting for every channel.
 
 ## MCP tools
 
@@ -440,10 +440,9 @@ Reasoning fragments are still never persisted.
 
 MCP servers run as local processes with the service's privileges and their
 output is untrusted. Keep Gabriel bound to loopback, only register servers you
-control, and prefer read-only tools. QQ is a public channel, so
-`QQ_MCP_ENABLED=false` is the default: QQ conversations use the plain model
-unless you explicitly set `QQ_MCP_ENABLED=true`. The loopback-only Web API is
-unaffected.
+control, and prefer read-only tools. MCP tools are shared by every channel, so
+keep `MCP_ENABLED=false` unless you accept that public bot users can trigger
+them.
 
 ## Configuration
 

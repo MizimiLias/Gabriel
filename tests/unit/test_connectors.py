@@ -8,6 +8,7 @@ import pytest
 from app.connectors.manager import ConnectorManager
 from app.integrations.qq.connector import QQBotConnector
 from app.integrations.qq.handler import QQMessageHandler
+from tests.support import CHANNEL_TURN_OPTIONS
 
 
 class FakeClient:
@@ -103,6 +104,7 @@ async def test_qq_connector_closes_sdk_client() -> None:
         app_timezone="Asia/Shanghai",
         service_scope=lambda: None,  # type: ignore[arg-type,return-value]
         event_store_scope=lambda: None,  # type: ignore[arg-type,return-value]
+        turn_options=CHANNEL_TURN_OPTIONS,
     )
     client = FakeClient()
     connector = QQBotConnector(
@@ -124,6 +126,7 @@ async def test_qq_connector_closes_sdk_client_on_cancellation() -> None:
         app_timezone="Asia/Shanghai",
         service_scope=lambda: None,  # type: ignore[arg-type,return-value]
         event_store_scope=lambda: None,  # type: ignore[arg-type,return-value]
+        turn_options=CHANNEL_TURN_OPTIONS,
     )
     client = BlockingFakeClient()
     connector = QQBotConnector(

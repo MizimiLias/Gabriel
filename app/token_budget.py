@@ -11,7 +11,6 @@ from functools import lru_cache
 from typing import Any
 
 import structlog
-from pydantic import BaseModel
 
 logger = structlog.get_logger(__name__)
 
@@ -43,6 +42,12 @@ def _encoding() -> Any | None:
         return None
 
 
+def warm_tokenizer() -> None:
+    """Load the tokenizer before the first request needs it."""
+
+    _encoding()
+
+
 def count_text_tokens(text: str) -> int:
     """Return an estimated token count for one string."""
 
@@ -54,18 +59,11 @@ def count_text_tokens(text: str) -> int:
     return _fallback_count(text)
 
 
-def count_message_tokens(
-    role: str, contents: Sequence[dict[str, Any] | BaseModel]
-) -> int:
-    """Return an estimated token count for one stored message row.
-
-    ``contents`` may hold raw JSONB dicts or already validated part models, since
-    repositories hand back either shape.
-    """
+def count_message_tokens(role: str, contents: Sequence[dict[str, Any]]) -> int:
+    """Return an estimated token count for one stored message row."""
 
     total = _MESSAGE_OVERHEAD_TOKENS + count_text_tokens(role)
-    for raw_part in contents:
-        part = raw_part if isinstance(raw_part, dict) else raw_part.model_dump(mode="json")
+    for part in contents:
         part_type = part.get("type")
         if part_type == "text":
             total += count_text_tokens(str(part.get("text", "")))

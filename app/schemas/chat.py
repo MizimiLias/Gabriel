@@ -6,9 +6,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.domain.content import ContentPart, StoredContentPart, validate_user_contents
+from app.domain.session import SessionSource
 from app.entities.chat_message import MessageRole
-from app.entities.chat_session import SessionSource
-from app.schemas.content import ContentPart, StoredContentPart, TextPart
 
 
 class ChatRequest(BaseModel):
@@ -21,12 +21,10 @@ class ChatRequest(BaseModel):
     persona_id: UUID | None = None
 
     @model_validator(mode="after")
-    def validate_total_text_length(self) -> ChatRequest:
-        """Keep one request within the legacy total text budget."""
+    def validate_text_length(self) -> ChatRequest:
+        """Keep one request within the shared text budget."""
 
-        total = sum(len(part.text) for part in self.contents if isinstance(part, TextPart))
-        if total > 32_000:
-            raise ValueError("Text parts exceed the 32000 character limit.")
+        validate_user_contents(self.contents)
         return self
 
 

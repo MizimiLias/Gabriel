@@ -8,14 +8,11 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.messages import HumanMessage
 
-from app.entities.chat_session import SessionSource
-from app.integrations.qq.handler import (
-    QQInboundMessage,
-    QQMessageHandler,
-    resolve_qq_session,
-    split_qq_reply,
-)
-from app.schemas.content import TextPart, plain_text_from_parts
+from app.domain.content import TextPart, parse_stored_parts, plain_text_from_parts
+from app.domain.session import SessionSource
+from app.domain.turn import TurnOptions
+from app.integrations.channel import ChannelInboundMessage, split_reply
+from app.integrations.qq.handler import QQMessageHandler, resolve_qq_session
 from app.services.chat_service import ChatService
 from tests.support import (
     FakeChatModel,
@@ -61,12 +58,12 @@ def _inbound_message(
     image_urls: tuple[str, ...] = (),
     sender_name: str | None = None,
     sender_id: str | None = None,
-) -> QQInboundMessage:
+) -> ChannelInboundMessage:
     async def reply(text: str, sequence: int) -> object:
         replies.append((text, sequence))
         return object()
 
-    return QQInboundMessage(
+    return ChannelInboundMessage(
         source=source,
         event_id=event_id,
         conversation_id=conversation_id,
@@ -102,6 +99,10 @@ def _handler(
         app_timezone="Asia/Shanghai",
         service_scope=service_scope,
         event_store_scope=store_scope,
+        turn_options=TurnOptions(
+            budget_tokens=make_settings().chat_context_max_tokens,
+            generate_title=False,
+        ),
     )
 
 
@@ -118,7 +119,7 @@ def test_session_identity_is_stable_per_qq_conversation() -> None:
 
 
 def test_reply_splitter_obeys_part_limit_and_marks_truncation() -> None:
-    parts = split_qq_reply("x" * 9_000, max_parts=5)
+    parts = split_reply("x" * 9_000, max_parts=5)
 
     assert len(parts) == 5
     assert all(len(part) <= 1_500 for part in parts)
@@ -315,7 +316,7 @@ async def test_long_reply_increments_sequence() -> None:
 
 @pytest.mark.parametrize("source", [SessionSource.QQ_C2C, SessionSource.QQ_GROUP])
 def test_splitter_returns_single_short_message(source: SessionSource) -> None:
-    assert split_qq_reply(" hello ", 4 if source == SessionSource.QQ_C2C else 5) == ["hello"]
+    assert split_reply(" hello ", 4 if source == SessionSource.QQ_C2C else 5) == ["hello"]
 
 
 async def test_group_message_keeps_content_clean_and_puts_sender_in_reminder() -> None:
@@ -337,7 +338,7 @@ async def test_group_message_keeps_content_clean_and_puts_sender_in_reminder() -
 
     stored_parts = repository.saved_exchanges[0][1]
     assert stored_parts[0] == {"type": "text", "text": "hello"}
-    assert plain_text_from_parts(stored_parts) == "hello"
+    assert plain_text_from_parts(parse_stored_parts(stored_parts)) == "hello"
     reminder = reminder_text_from_parts(stored_parts)
     assert reminder.startswith("<system_reminder>Current datetime: ")
     assert reminder.endswith("</system_reminder>")
@@ -361,7 +362,7 @@ async def test_group_message_without_name_uses_openid_only() -> None:
     )
 
     stored_parts = repository.saved_exchanges[0][1]
-    assert plain_text_from_parts(stored_parts) == "hello"
+    assert plain_text_from_parts(parse_stored_parts(stored_parts)) == "hello"
     reminder = reminder_text_from_parts(stored_parts)
     assert "Sender: openid member-123456789" in reminder
     assert "Sender: member-1" not in reminder
@@ -384,7 +385,7 @@ async def test_sender_name_is_sanitized() -> None:
     )
 
     stored_parts = repository.saved_exchanges[0][1]
-    assert plain_text_from_parts(stored_parts) == "hello"
+    assert plain_text_from_parts(parse_stored_parts(stored_parts)) == "hello"
     reminder = reminder_text_from_parts(stored_parts)
     assert "Sender: Alice Admin" in reminder
     assert "<Alice>" not in reminder
@@ -448,7 +449,7 @@ async def test_c2c_message_has_no_sender_metadata() -> None:
     )
 
     stored_parts = repository.saved_exchanges[0][1]
-    assert plain_text_from_parts(stored_parts) == "hello"
+    assert plain_text_from_parts(parse_stored_parts(stored_parts)) == "hello"
     assert "Sender:" not in reminder_text_from_parts(stored_parts)
 
 
@@ -468,7 +469,7 @@ async def test_group_message_without_identity_has_no_sender_line() -> None:
     )
 
     stored_parts = repository.saved_exchanges[0][1]
-    assert plain_text_from_parts(stored_parts) == "hello"
+    assert plain_text_from_parts(parse_stored_parts(stored_parts)) == "hello"
     assert "Sender:" not in reminder_text_from_parts(stored_parts)
 
 
@@ -543,7 +544,9 @@ async def test_group_history_replays_sender_attribution() -> None:
     human_messages = [
         message for message in model.last_messages if isinstance(message, HumanMessage)
     ]
-    assert [plain_text_from_parts(message.content) for message in human_messages] == [
+    assert [
+        plain_text_from_parts(parse_stored_parts(message.content)) for message in human_messages
+    ] == [
         "first",
         "second",
     ]
@@ -599,6 +602,7 @@ async def test_handler_enriches_contents_before_calling_service() -> None:
         app_timezone="Asia/Shanghai",
         service_scope=service_scope,  # type: ignore[arg-type]
         event_store_scope=store_scope,
+        turn_options=TurnOptions(budget_tokens=200_000, generate_title=False),
     )
 
     await handler.handle(
@@ -620,4 +624,7 @@ async def test_handler_enriches_contents_before_calling_service() -> None:
     assert isinstance(reminder, TextPart)
     assert reminder.text.startswith("<system_reminder>Current datetime: ")
     assert "Sender: Alice (openid: member-1)" in reminder.text
-    assert set(captured["kwargs"]) == {"source", "external_key"}
+    assert set(captured["kwargs"]) == {"options", "binding"}
+    assert captured["kwargs"]["options"].generate_title is False
+    assert captured["kwargs"]["binding"].source is SessionSource.QQ_GROUP
+    assert captured["kwargs"]["binding"].external_key == "app-1:group-1"

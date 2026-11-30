@@ -1,14 +1,24 @@
 """Context compaction tests for the chat service."""
 
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 
+from app.domain.session import SessionSource
 from app.entities.chat_message import ChatMessage, MessageKind
-from app.entities.chat_session import SessionSource
 from app.prompts import COMPACTION_SYSTEM_PROMPT
-from app.repositories.chat_repository import ChatRepository, StoredHeaderMessage
+from app.repositories.chat_repository import (
+    ChatRepository,
+    StoredHeaderMessage,
+    StoredMessageDraft,
+)
 from app.services.chat_service import ChatService
-from tests.support import FakeChatModel, FakeChatRepository, make_settings, text_parts
+from tests.support import (
+    ChatServiceAdapter,
+    FakeChatModel,
+    FakeChatRepository,
+    make_settings,
+    text_parts,
+)
 
 
 def build_service(
@@ -16,12 +26,14 @@ def build_service(
     repository: FakeChatRepository,
     model: FakeChatModel,
     **setting_overrides: object,
-) -> ChatService:
-    return ChatService(
+) -> Any:
+    settings = make_settings(**setting_overrides)
+    service = ChatService(
         cast(ChatRepository, repository),
         model.as_base_chat_model(),
-        make_settings(**setting_overrides),
+        settings,
     )
+    return ChatServiceAdapter(service, settings)
 
 
 async def _seed_history(
@@ -179,6 +191,67 @@ async def test_summary_is_placed_after_the_persona_header() -> None:
     assert active[3].kind == MessageKind.SUMMARY.value
 
 
+async def test_compaction_transcript_includes_tool_trace() -> None:
+    repository = FakeChatRepository()
+    model = FakeChatModel(response="summary")
+    service = build_service(
+        repository=repository,
+        model=model,
+        chat_context_max_tokens=1,
+        chat_compaction_keep_messages=2,
+    )
+    session_id = uuid4()
+
+    await repository.save_exchange(
+        session_id=session_id,
+        user_contents=[{"type": "text", "text": "weather?"}],
+        assistant_contents=[{"type": "text", "text": "It is sunny."}],
+        assistant_message_id=uuid4(),
+        trace_messages=[
+            StoredMessageDraft(
+                role="assistant",
+                contents=[
+                    {
+                        "type": "tool_call",
+                        "id": "call-1",
+                        "name": "get_weather",
+                        "args": {"city": "北京"},
+                    }
+                ],
+            ),
+            StoredMessageDraft(
+                role="tool",
+                contents=[
+                    {
+                        "type": "tool_result",
+                        "tool_call_id": "call-1",
+                        "name": "get_weather",
+                        "content": "晴 20 度",
+                        "is_error": False,
+                    }
+                ],
+            ),
+        ],
+        source=SessionSource.QQ_C2C,
+        external_key="app:user",
+    )
+    await repository.save_exchange(
+        session_id=session_id,
+        user_contents=[{"type": "text", "text": "follow-up"}],
+        assistant_contents=[{"type": "text", "text": "Sure."}],
+        assistant_message_id=uuid4(),
+        source=SessionSource.QQ_C2C,
+        external_key="app:user",
+    )
+
+    await service.send_message(session_id, text_parts("latest"), source=SessionSource.QQ_C2C)
+
+    summarizer_call = next(call for call in model.calls if call[0].text == COMPACTION_SYSTEM_PROMPT)
+    transcript = summarizer_call[1].text
+    assert "tool_call get_weather" in transcript
+    assert "晴 20 度" in transcript
+
+
 async def test_compaction_is_skipped_below_the_threshold() -> None:
     repository = FakeChatRepository()
     model = FakeChatModel()
@@ -232,7 +305,5 @@ async def test_failed_summary_leaves_history_untouched() -> None:
     except Exception:
         pass
 
-    assert [row.id for row in repository.messages[session_id]] == [
-        row.id for row in rows_before
-    ]
+    assert [row.id for row in repository.messages[session_id]] == [row.id for row in rows_before]
     assert all(isinstance(row, ChatMessage) for row in repository.messages[session_id])

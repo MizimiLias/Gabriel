@@ -121,33 +121,9 @@ async def test_stream_maps_tokens_and_tool_events() -> None:
     assert graph.astream_kwargs["stream_mode"] == ["messages", "updates"]
 
 
-async def test_stream_accepts_v2_dict_payloads() -> None:
-    graph = FakeGraph(
-        invoke_result={"messages": []},
-        items=[
-            {
-                "type": "messages",
-                "data": (AIMessageChunk(content="hello"), {"langgraph_node": "model"}),
-            },
-            {
-                "type": "updates",
-                "data": {"model": {"messages": [AIMessage(content="", tool_calls=[_tool_call()])]}},
-            },
-        ],
-    )
-    agent = LangChainChatAgent(graph)
-
-    events = [event async for event in agent.stream([HumanMessage(content="hi")])]
-
-    assert events == [
-        AgentToken(delta="hello"),
-        AgentToolCalls(calls=(_tool_call(),), text=""),
-    ]
-
-
 async def test_stream_rejects_unknown_payload_shape() -> None:
     graph = FakeGraph(invoke_result={"messages": []}, items=[("unknown", None)])
     agent = LangChainChatAgent(graph)
 
-    with pytest.raises(RuntimeError, match="Unexpected agent stream payload"):
+    with pytest.raises(RuntimeError, match="Unexpected agent stream mode"):
         [event async for event in agent.stream([HumanMessage(content="hi")])]

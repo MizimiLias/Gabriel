@@ -1,7 +1,7 @@
 """ChatService tool-calling integration tests."""
 
 from datetime import UTC, datetime
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -23,8 +23,10 @@ from app.services.chat_service import (
     StreamToken,
     StreamToolCalls,
     StreamToolResult,
+    ToolCallInfo,
 )
 from tests.support import (
+    ChatServiceAdapter,
     FakeChatAgent,
     FakeChatModel,
     FakeChatRepository,
@@ -59,13 +61,15 @@ def build_service(
     repository: FakeChatRepository,
     model: FakeChatModel,
     agent: FakeChatAgent | None = None,
-) -> ChatService:
-    return ChatService(
+) -> Any:
+    settings = make_settings()
+    service = ChatService(
         cast(ChatRepository, repository),
         model.as_base_chat_model(),
-        make_settings(),
+        settings,
         agent=agent,
     )
+    return ChatServiceAdapter(service, settings)
 
 
 def _agent_result(text: str) -> AgentResult:
@@ -138,6 +142,7 @@ async def test_leading_partial_turn_is_trimmed_before_replay() -> None:
             session_id=session_id,
             role="assistant",
             contents=[_TOOL_PARTS],
+            token_count=0,
             created_at=now,
         ),
         ChatMessage(
@@ -145,6 +150,7 @@ async def test_leading_partial_turn_is_trimmed_before_replay() -> None:
             session_id=session_id,
             role="tool",
             contents=[_TOOL_RESULT_PARTS],
+            token_count=0,
             created_at=now,
         ),
         ChatMessage(
@@ -152,6 +158,7 @@ async def test_leading_partial_turn_is_trimmed_before_replay() -> None:
             session_id=session_id,
             role="user",
             contents=text_parts("上一轮"),
+            token_count=0,
             created_at=now,
         ),
         ChatMessage(
@@ -159,6 +166,7 @@ async def test_leading_partial_turn_is_trimmed_before_replay() -> None:
             session_id=session_id,
             role="assistant",
             contents=text_parts("上一轮回答"),
+            token_count=0,
             created_at=now,
         ),
     ]
@@ -197,7 +205,10 @@ async def test_stream_message_emits_tool_events_and_persists_trace() -> None:
 
     assert isinstance(events[0], StreamStart)
     assert events[1] == StreamToken(delta="查一下")
-    assert events[2] == StreamToolCalls(calls=(_TOOL_CALL,), text="查一下")
+    assert events[2] == StreamToolCalls(
+        calls=(ToolCallInfo(id="call-1", name="get_weather", args={"city": "北京"}),),
+        text="查一下",
+    )
     assert events[3] == StreamToolResult(
         tool_call_id="call-1",
         name="get_weather",

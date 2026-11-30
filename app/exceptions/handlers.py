@@ -53,7 +53,7 @@ async def chat_session_not_found_handler(request: Request, exc: Exception) -> JS
         code="chat-session-not-found",
         title="Chat session not found",
         status=404,
-        detail=str(exc) or "The requested chat session does not exist.",
+        detail=str(exc),
     )
 
 
@@ -63,7 +63,7 @@ async def persona_not_found_handler(request: Request, exc: Exception) -> JSONRes
         code="persona-not-found",
         title="Persona not found",
         status=404,
-        detail=str(exc) or "The requested persona does not exist.",
+        detail=str(exc),
     )
 
 
@@ -73,7 +73,7 @@ async def persona_conflict_handler(request: Request, exc: Exception) -> JSONResp
         code="persona-conflict",
         title="Persona conflict",
         status=409,
-        detail=str(exc) or "The persona conflicts with an existing one.",
+        detail=str(exc),
     )
 
 
@@ -83,7 +83,7 @@ async def persona_validation_handler(request: Request, exc: Exception) -> JSONRe
         code="persona-validation-error",
         title="Persona validation failed",
         status=422,
-        detail=str(exc) or "The persona input is invalid.",
+        detail=str(exc),
     )
 
 
@@ -93,7 +93,7 @@ async def chat_upstream_error_handler(request: Request, exc: Exception) -> JSONR
         code="llm-upstream-error",
         title="Language model unavailable",
         status=502,
-        detail=str(exc) or "The language model could not complete the request.",
+        detail=str(exc),
     )
 
 
@@ -103,7 +103,7 @@ async def database_unavailable_handler(request: Request, exc: Exception) -> JSON
         code="database-unavailable",
         title="Database unavailable",
         status=503,
-        detail=str(exc) or "The database is not ready.",
+        detail=str(exc),
     )
 
 
@@ -113,8 +113,7 @@ async def database_error_handler(request: Request, exc: Exception) -> JSONRespon
 
 
 async def validation_error_handler(request: Request, exc: Exception) -> JSONResponse:
-    if not isinstance(exc, RequestValidationError):
-        return await unhandled_error_handler(request, exc)
+    assert isinstance(exc, RequestValidationError)
     errors = [
         {
             "loc": list(error.get("loc", ())),
@@ -134,8 +133,9 @@ async def validation_error_handler(request: Request, exc: Exception) -> JSONResp
 
 
 async def http_error_handler(request: Request, exc: Exception) -> JSONResponse:
-    status_code = exc.status_code if isinstance(exc, StarletteHTTPException) else 500
-    detail = str(exc.detail) if isinstance(exc, StarletteHTTPException) else str(exc)
+    assert isinstance(exc, StarletteHTTPException)
+    status_code = exc.status_code
+    detail = str(exc.detail)
     return _problem(
         request,
         code="http-error",

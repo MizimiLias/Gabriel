@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import discord
 
-from app.entities.chat_session import SessionSource
-from app.integrations.channel import ChannelInboundMessage
+from app.domain.session import SessionSource
+from app.integrations.channel import ChannelInboundMessage, image_urls
 from app.integrations.discord import mapping
 from app.integrations.discord.connector import (
     DiscordBotClient,
@@ -75,7 +75,7 @@ def test_image_urls_keeps_only_non_empty_image_attachments() -> None:
         SimpleNamespace(content_type=None, url="https://cdn/3.png"),
     ]
 
-    assert mapping.image_urls(attachments) == ("https://cdn/1.png",)
+    assert image_urls(attachments) == ("https://cdn/1.png",)
 
 
 def test_classify_source_separates_dm_guild_and_group_dm() -> None:

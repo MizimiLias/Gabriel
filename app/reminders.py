@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from app.schemas.content import (
+from app.domain.content import (
     SYSTEM_REMINDER_PREFIX,
     SYSTEM_REMINDER_SUFFIX,
     ContentPart,

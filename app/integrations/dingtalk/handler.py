@@ -9,9 +9,7 @@ import asyncio
 import re
 from typing import Any, Protocol
 
-import structlog
-
-from app.entities.chat_session import SessionSource
+from app.domain.session import SessionSource
 from app.integrations.channel import (
     ChannelInboundMessage,
     ChatChannelHandler,
@@ -19,10 +17,7 @@ from app.integrations.channel import (
     SessionIdentity,
     format_sender_line,
     resolve_session_id,
-    split_reply,
 )
-
-logger = structlog.get_logger(__name__)
 
 # DingTalk accepts long markdown replies; one message per turn, no chunking.
 DINGTALK_REPLY_LIMITS = {
@@ -32,7 +27,7 @@ DINGTALK_REPLY_LIMITS = {
 _DINGTALK_REPLY_CHARS = 20_000
 
 _TEXT_MESSAGE_TYPES = {"text"}
-_RICH_TEXT_MESSAGE_TYPES = {"richText", "rich_text"}
+_RICH_TEXT_MESSAGE_TYPES = {"richText"}
 _C2C_CONVERSATION_TYPE = "1"
 
 # DingTalk prefixes group mentions as ``@BotName`` inside the text body.
@@ -118,35 +113,17 @@ class DingTalkMessageHandler(ChatChannelHandler):
     reply_limits = DINGTALK_REPLY_LIMITS
     reply_chunk_chars = _DINGTALK_REPLY_CHARS
 
-    def __init__(
-        self,
-        *,
-        app_timezone: str,
-        service_scope: Any,
-        event_store_scope: Any,
-    ) -> None:
-        super().__init__(
-            app_timezone=app_timezone,
-            service_scope=service_scope,
-            event_store_scope=event_store_scope,
-        )
-
-    def _identity_for(self, message: ChannelInboundMessage) -> SessionIdentity:
+    async def _resolve_identity(self, message: ChannelInboundMessage) -> SessionIdentity:
         external_key = f"dingtalk:{message.conversation_id}"
         return SessionIdentity(
             session_id=resolve_session_id(message.source, external_key),
             external_key=external_key,
         )
 
-    async def _resolve_identity(self, message: ChannelInboundMessage) -> SessionIdentity:
-        return self._identity_for(message)
-
     def _sender_line(self, message: ChannelInboundMessage) -> str | None:
-        # DingTalk already exposes a stable staff id; group attribution mirrors QQ.
-        # Raw values are preserved here; the shared reminder builder cleans the line.
         if message.source is not SessionSource.DINGTALK_GROUP:
             return None
-        return format_sender_line(message, sanitize=False)
+        return format_sender_line(message)
 
     async def handle_chatbot_message(
         self,
@@ -165,8 +142,4 @@ class DingTalkMessageHandler(ChatChannelHandler):
         await self.handle(channel_message)
 
 
-__all__ = [
-    "DingTalkMessageHandler",
-    "split_reply",
-    "to_channel_message",
-]
+__all__ = ["DingTalkMessageHandler", "to_channel_message"]

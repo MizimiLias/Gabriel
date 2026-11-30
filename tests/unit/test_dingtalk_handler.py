@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
-from app.entities.chat_session import SessionSource
+from app.domain.session import SessionSource
 from app.integrations.channel import ChannelInboundMessage
 from app.integrations.dingtalk.handler import (
     DingTalkMessageHandler,
@@ -12,6 +12,7 @@ from app.integrations.dingtalk.handler import (
 )
 from app.services.chat_service import ChatService
 from tests.support import (
+    CHANNEL_TURN_OPTIONS,
     FakeChatModel,
     FakeChatRepository,
     make_settings,
@@ -94,6 +95,7 @@ def _handler() -> DingTalkMessageHandler:
         app_timezone="Asia/Shanghai",
         service_scope=service_scope,
         event_store_scope=store_scope,
+        turn_options=CHANNEL_TURN_OPTIONS,
     )
 
 
@@ -218,6 +220,7 @@ async def test_long_reply_is_sent_whole_not_split_at_the_qq_limit() -> None:
         app_timezone="Asia/Shanghai",
         service_scope=service_scope,
         event_store_scope=store_scope,
+        turn_options=CHANNEL_TURN_OPTIONS,
     )
     replies: list[tuple[str, int]] = []
 
@@ -265,6 +268,7 @@ async def test_group_sender_line_is_added_to_the_reminder() -> None:
         app_timezone="Asia/Shanghai",
         service_scope=service_scope,  # type: ignore[arg-type]
         event_store_scope=store_scope,
+        turn_options=CHANNEL_TURN_OPTIONS,
     )
     replies: list[tuple[str, int]] = []
 
@@ -289,7 +293,7 @@ async def test_group_sender_line_is_added_to_the_reminder() -> None:
     assert "Sender: Alice (id: sender-1)" in reminder_text_from_parts(contents)
 
 
-def test_handler_identity_is_stable_and_source_scoped() -> None:
+async def test_handler_identity_is_stable_and_source_scoped() -> None:
     handler = _handler()
     direct = to_channel_message(
         FakeChatbotMessage(conversation_type="1"), reply=lambda text, sequence: None
@@ -299,5 +303,5 @@ def test_handler_identity_is_stable_and_source_scoped() -> None:
         reply=lambda text, sequence: None,
     )
 
-    assert handler._identity_for(direct) != handler._identity_for(group)
+    assert await handler._resolve_identity(direct) != await handler._resolve_identity(group)
     assert isinstance(direct, ChannelInboundMessage)

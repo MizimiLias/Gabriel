@@ -1,3 +1,17 @@
+0.2.0 cleanup and correctness refactor
+
+1. introduce channel-neutral TurnOptions/SessionBinding and remove source/sender branching from ChatService
+2. split content parts into app/domain and LangChain conversion into app/agents/mapping
+3. add a single build_chat_service factory shared by the API and channel integrations
+4. persist per-message token_count and release the read transaction before LLM/SSE work
+5. apply compaction atomically with the exchange, render tool calls/results in summaries, and stop unbounded re-summarization
+6. fix data loss: allow long model replies, enforce role/part and tool-call pairing invariants, persist dangling tool calls as errors
+7. replace per-channel MCP switches with the single global MCP_ENABLED
+8. remove backward-compatible aliases, dead methods, duplicate validation, and unreachable defensive branches
+9. bound session locks, warm the tokenizer at startup, cap DingTalk concurrency, and reset connector backoff
+10. add CLAUDE.md and update README/env examples; keep the opencode zen X-Opencode-Session header
+11. add migration 0011 for token_count; it truncates existing chat_messages
+
 0.1.0 add dingtalk integration
 
 1. refactor parts field in ChatMessage to contents

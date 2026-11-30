@@ -8,8 +8,9 @@ import structlog
 from botpy import connection as botpy_connection
 from botpy.message import C2CMessage, GroupMessage
 
-from app.entities.chat_session import SessionSource
-from app.integrations.qq.handler import QQInboundMessage, QQMessageHandler
+from app.domain.session import SessionSource
+from app.integrations.channel import ChannelInboundMessage, image_urls
+from app.integrations.qq.handler import QQMessageHandler
 
 logger = structlog.get_logger(__name__)
 
@@ -79,12 +80,12 @@ class QQBotClient(botpy.Client):
 
     async def on_group_at_message_create(self, message: GroupMessage) -> None:
         await self._handler.handle(
-            QQInboundMessage(
+            ChannelInboundMessage(
                 source=SessionSource.QQ_GROUP,
                 event_id=message.id,
                 conversation_id=message.group_openid,
                 text_parts=(message.content or "",),
-                image_urls=self._image_urls(message.attachments),
+                image_urls=image_urls(message.attachments),
                 reply=self._reply_callback(message),
                 sender_name=getattr(message, "author_name", None),
                 sender_id=getattr(message.author, "member_openid", None),
@@ -93,34 +94,15 @@ class QQBotClient(botpy.Client):
 
     async def on_c2c_message_create(self, message: C2CMessage) -> None:
         await self._handler.handle(
-            QQInboundMessage(
+            ChannelInboundMessage(
                 source=SessionSource.QQ_C2C,
                 event_id=message.id,
                 conversation_id=message.author.user_openid,
                 text_parts=(message.content or "",),
-                image_urls=self._image_urls(message.attachments),
+                image_urls=image_urls(message.attachments),
                 reply=self._reply_callback(message),
             )
         )
-
-    @staticmethod
-    def _image_urls(attachments: object) -> tuple[str, ...]:
-        """Extract accessible image URLs from botpy attachment objects."""
-
-        if not isinstance(attachments, list):
-            return ()
-        urls: list[str] = []
-        for attachment in attachments:
-            content_type = getattr(attachment, "content_type", None)
-            url = getattr(attachment, "url", None)
-            if (
-                isinstance(content_type, str)
-                and content_type.startswith("image/")
-                and isinstance(url, str)
-                and url.strip()
-            ):
-                urls.append(url.strip())
-        return tuple(urls)
 
     @staticmethod
     def _reply_callback(

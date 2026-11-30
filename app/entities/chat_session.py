@@ -1,26 +1,14 @@
 """Chat session entity."""
 
 from datetime import UTC, datetime
-from enum import StrEnum
 from uuid import UUID, uuid4
 
 from sqlalchemy import DateTime, ForeignKey, Index, String, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.domain.session import SessionSource
 from app.entities.base import Base
-
-
-class SessionSource(StrEnum):
-    """The channel that owns a chat session."""
-
-    WEB = "web"
-    QQ_C2C = "qq_c2c"
-    QQ_GROUP = "qq_group"
-    DINGTALK_C2C = "dingtalk_c2c"
-    DINGTALK_GROUP = "dingtalk_group"
-    DISCORD_C2C = "discord_c2c"
-    DISCORD_GROUP = "discord_group"
 
 
 class ChatSession(Base):

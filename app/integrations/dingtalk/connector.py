@@ -16,6 +16,8 @@ logger = structlog.get_logger(__name__)
 
 _STREAM_TOPIC = "/v1.0/im/bot/messages/get"
 _ACK_OK = 200
+_MAX_CONCURRENT_MESSAGES = 16
+_DRAIN_TIMEOUT_SECONDS = 30.0
 
 
 class StreamClient(Protocol):
@@ -47,20 +49,20 @@ class AckThenProcessHandler:
         self._chatbot = chatbot
         self._chatbot_handler = chatbot_handler
         self._tasks: set[asyncio.Task[None]] = set()
+        self._semaphore = asyncio.Semaphore(_MAX_CONCURRENT_MESSAGES)
 
     async def process(self, message: Any) -> tuple[int, str]:
         """Acknowledge one callback and schedule the slow work."""
 
-        task = asyncio.create_task(self._run(getattr(message, "data", message)))
+        task = asyncio.create_task(self._run(message))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return _ACK_OK, "ok"
 
     async def _run(self, payload: Any) -> None:
         try:
-            await self._chatbot_handler.handle_chatbot_message(
-                payload, chatbot=self._chatbot
-            )
+            async with self._semaphore:
+                await self._chatbot_handler.handle_chatbot_message(payload, chatbot=self._chatbot)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -72,8 +74,15 @@ class AckThenProcessHandler:
     async def drain(self) -> None:
         """Wait for every in-flight message task (used on shutdown and in tests)."""
 
-        if self._tasks:
-            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+        if not self._tasks:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*list(self._tasks), return_exceptions=True),
+                timeout=_DRAIN_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            logger.warning("dingtalk_drain_timed_out", pending=len(self._tasks))
 
 
 class DingTalkStreamConnector:

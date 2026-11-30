@@ -58,9 +58,7 @@ def test_bridge_is_an_sdk_callback_handler() -> None:
     """The SDK calls ``raw_process``; only a CallbackHandler subclass provides it."""
 
     pipeline = RecordingPipeline()
-    handler = build_sdk_callback_handler(
-        pipeline, chatbot=RecordingChatbot(), client=object()
-    )
+    handler = build_sdk_callback_handler(pipeline, chatbot=RecordingChatbot(), client=object())
 
     assert isinstance(handler, CallbackHandler)
     assert callable(getattr(handler, "raw_process", None))
@@ -68,9 +66,7 @@ def test_bridge_is_an_sdk_callback_handler() -> None:
 
 async def test_bridge_converts_the_callback_payload_into_a_chatbot_message() -> None:
     pipeline = RecordingPipeline()
-    handler = build_sdk_callback_handler(
-        pipeline, chatbot=RecordingChatbot(), client=object()
-    )
+    handler = build_sdk_callback_handler(pipeline, chatbot=RecordingChatbot(), client=object())
 
     await handler.process(_callback_message())
     await handler.drain()
@@ -86,9 +82,7 @@ async def test_bridge_converts_the_callback_payload_into_a_chatbot_message() -> 
 
 async def test_bridge_acks_with_the_sdk_ack_envelope() -> None:
     pipeline = RecordingPipeline()
-    handler = build_sdk_callback_handler(
-        pipeline, chatbot=RecordingChatbot(), client=object()
-    )
+    handler = build_sdk_callback_handler(pipeline, chatbot=RecordingChatbot(), client=object())
 
     ack = await handler.raw_process(_callback_message())
 

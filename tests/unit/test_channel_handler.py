@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from typing import ClassVar
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from app.entities.chat_session import SessionSource
+from app.domain.session import SessionSource
 from app.integrations.channel import (
     ChannelInboundMessage,
     ChatChannelHandler,
@@ -15,7 +15,12 @@ from app.integrations.channel import (
 )
 from app.prompts import TITLE_SYSTEM_PROMPT
 from app.services.chat_service import ChatService
-from tests.support import FakeChatModel, FakeChatRepository, make_settings
+from tests.support import (
+    CHANNEL_TURN_OPTIONS,
+    FakeChatModel,
+    FakeChatRepository,
+    make_settings,
+)
 
 
 class FakeEventStore:
@@ -104,6 +109,7 @@ def _handler(
         app_timezone="Asia/Shanghai",
         service_scope=service_scope,
         event_store_scope=event_store_scope,
+        turn_options=CHANNEL_TURN_OPTIONS,
     )
     return handler, event_store, repository, chat_model
 
@@ -235,12 +241,3 @@ def test_format_sender_line_sanitizes_and_truncates_by_default() -> None:
     )
 
     assert line == f"Sender: Alice Admin (openid: {'b' * 127}…)"
-
-
-def test_format_sender_line_can_preserve_raw_values() -> None:
-    line = format_sender_line(
-        _sender_message(sender_name="<Alice>", sender_id="member-1"),
-        sanitize=False,
-    )
-
-    assert line == "Sender: <Alice> (id: member-1)"

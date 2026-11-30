@@ -39,11 +39,6 @@ class FakeChatbotHandler:
         await self.gate.wait()
 
 
-class FakeSdkMessage:
-    def __init__(self, payload: object = None) -> None:
-        self.data = payload
-
-
 def _ack_handler(pipeline: FakeChatbotHandler) -> AckThenProcessHandler:
     return AckThenProcessHandler(chatbot=object(), chatbot_handler=pipeline)
 
@@ -52,7 +47,7 @@ async def test_ack_is_returned_before_processing_finishes() -> None:
     pipeline = FakeChatbotHandler()
     handler = _ack_handler(pipeline)
 
-    code, _message = await handler.process(FakeSdkMessage("payload"))
+    code, _message = await handler.process("payload")
 
     assert code == 200
     await asyncio.sleep(0)
@@ -63,7 +58,7 @@ async def test_drain_waits_for_background_processing() -> None:
     pipeline = FakeChatbotHandler()
     handler = _ack_handler(pipeline)
 
-    await handler.process(FakeSdkMessage("payload"))
+    await handler.process("payload")
     pipeline.gate.set()
     await handler.drain()
 

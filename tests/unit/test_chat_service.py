@@ -1,14 +1,21 @@
 """Chat service memory, title, and persistence tests."""
 
 from datetime import UTC, datetime
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
 
+from app.domain.content import (
+    ImageURL,
+    ImageURLPart,
+    TextPart,
+    parse_stored_parts,
+    plain_text_from_parts,
+)
+from app.domain.session import SessionSource
 from app.entities.chat_message import ChatMessage, MessageKind
-from app.entities.chat_session import SessionSource
-from app.exceptions.chat import PersonaNotFoundError
+from app.exceptions.chat import ChatUpstreamError, PersonaNotFoundError
 from app.prompts import TITLE_SYSTEM_PROMPT
 from app.repositories.chat_repository import ChatRepository, StoredHeaderMessage
 from app.repositories.persona_repository import (
@@ -17,9 +24,9 @@ from app.repositories.persona_repository import (
     PersonaRecord,
     PersonaRepository,
 )
-from app.schemas.content import ImageURL, ImageURLPart, TextPart, plain_text_from_parts
 from app.services.chat_service import ChatService, StreamDone, StreamStart, StreamToken
 from tests.support import (
+    ChatServiceAdapter,
     FakeChatModel,
     FakeChatRepository,
     FakePersonaRepository,
@@ -46,18 +53,20 @@ def build_service(
     model: FakeChatModel,
     persona_repository: FakePersonaRepository | None = None,
     **setting_overrides: object,
-) -> ChatService:
+) -> Any:
     persona_kwargs = (
         {}
         if persona_repository is None
         else {"persona_repository": cast(PersonaRepository, persona_repository)}
     )
-    return ChatService(
+    settings = make_settings(**setting_overrides)
+    service = ChatService(
         cast(ChatRepository, repository),
         model.as_base_chat_model(),
-        make_settings(**setting_overrides),
+        settings,
         **persona_kwargs,
     )
+    return ChatServiceAdapter(service, settings)
 
 
 async def test_second_turn_receives_persisted_history() -> None:
@@ -112,7 +121,7 @@ async def test_caller_enriched_contents_reach_model_and_storage() -> None:
     assert len(stored_parts) == 2
     assert stored_parts[0] == {"type": "text", "text": "hello"}
     assert stored_parts[1] == reminder.model_dump(mode="json")
-    assert plain_text_from_parts(stored_parts) == "hello"
+    assert plain_text_from_parts(parse_stored_parts(stored_parts)) == "hello"
 
     human_message = model.calls[0][-1]
     assert isinstance(human_message.content, list)
@@ -563,7 +572,9 @@ async def test_first_message_persists_the_persona_header_into_history() -> None:
         ("user", "dialogue"),
         ("assistant", "dialogue"),
     ]
-    assert [plain_text_from_parts(message.contents) for message in stored[:3]] == [
+    assert [
+        plain_text_from_parts(parse_stored_parts(message.contents)) for message in stored[:3]
+    ] == [
         "You are Ada.",
         "Who are you?",
         "I am Ada.",
@@ -618,6 +629,7 @@ async def test_summary_row_survives_trimming_from_a_persona_only_header() -> Non
             kind=MessageKind.PERSONA.value,
             contents=[{"type": "text", "text": "You are Ada."}],
             sequence=1,
+            token_count=0,
             created_at=now,
         ),
         ChatMessage(
@@ -629,6 +641,7 @@ async def test_summary_row_survives_trimming_from_a_persona_only_header() -> Non
                 {"type": "text", "text": "<conversation_summary>old talk</conversation_summary>"}
             ],
             sequence=10,
+            token_count=0,
             created_at=now,
         ),
         ChatMessage(
@@ -638,6 +651,7 @@ async def test_summary_row_survives_trimming_from_a_persona_only_header() -> Non
             kind=MessageKind.DIALOGUE.value,
             contents=[_TOOL_CALL_PARTS],
             sequence=11,
+            token_count=0,
             created_at=now,
         ),
         ChatMessage(
@@ -647,15 +661,14 @@ async def test_summary_row_survives_trimming_from_a_persona_only_header() -> Non
             kind=MessageKind.DIALOGUE.value,
             contents=text_parts("next question"),
             sequence=12,
+            token_count=0,
             created_at=now,
         ),
     ]
 
     await service.send_message(session_id, text_parts("hello"))
 
-    chat_call = next(
-        call for call in model.calls if call[0].text != TITLE_SYSTEM_PROMPT
-    )
+    chat_call = next(call for call in model.calls if call[0].text != TITLE_SYSTEM_PROMPT)
     rendered = [message.type for message in chat_call]
     texts = [visible_message_text(message) for message in chat_call]
     assert rendered == ["system", "system", "human", "human"]
@@ -689,3 +702,27 @@ async def test_stored_system_row_is_replayed_as_a_system_message() -> None:
         ("ai", "answer"),
         ("human", "hello"),
     ]
+
+
+async def test_long_assistant_response_is_persisted() -> None:
+    repository = FakeChatRepository()
+    response = "x" * 40_000
+    model = FakeChatModel(response=response)
+    service = build_service(repository=repository, model=model)
+    session_id = uuid4()
+
+    reply = await service.send_message(session_id, text_parts("hi"))
+
+    assert reply.message.contents == [{"type": "text", "text": response}]
+
+
+async def test_whitespace_only_assistant_response_is_rejected() -> None:
+    repository = FakeChatRepository()
+    model = FakeChatModel(response="   \n")
+    service = build_service(repository=repository, model=model)
+    session_id = uuid4()
+
+    with pytest.raises(ChatUpstreamError, match="empty response"):
+        await service.send_message(session_id, text_parts("hi"))
+
+    assert session_id not in repository.messages

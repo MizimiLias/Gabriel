@@ -1,11 +1,9 @@
 """Discord-specific identity, sender attribution, and reply limits."""
 
-from app.entities.chat_session import SessionSource
+from app.domain.session import SessionSource
 from app.integrations.channel import (
     ChannelInboundMessage,
     ChatChannelHandler,
-    EventStoreScope,
-    ServiceScope,
     SessionIdentity,
     format_sender_line,
     resolve_session_id,
@@ -38,19 +36,6 @@ class DiscordMessageHandler(ChatChannelHandler):
     channel_name = "discord"
     reply_limits = DISCORD_REPLY_LIMITS
     reply_chunk_chars = _DISCORD_REPLY_CHARS
-
-    def __init__(
-        self,
-        *,
-        app_timezone: str,
-        service_scope: ServiceScope,
-        event_store_scope: EventStoreScope,
-    ) -> None:
-        super().__init__(
-            app_timezone=app_timezone,
-            service_scope=service_scope,
-            event_store_scope=event_store_scope,
-        )
 
     async def _resolve_identity(self, message: ChannelInboundMessage) -> SessionIdentity:
         return resolve_discord_session(message.source, message.conversation_id)

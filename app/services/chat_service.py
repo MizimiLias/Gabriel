@@ -1,10 +1,13 @@
 """Chat orchestration and LangChain message history handling."""
 
 import asyncio
+import json
 import re
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 import structlog
@@ -12,6 +15,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.tool import ToolCall
 
+from app.agents.mapping import content_parts_for_model, parts_from_trace_message
 from app.agents.runtime import (
     AgentReasoning,
     AgentResult,
@@ -22,31 +26,31 @@ from app.agents.runtime import (
     extract_reasoning_delta,
 )
 from app.configs.settings import Settings
+from app.domain.content import (
+    ContentPart,
+    TextPart,
+    ToolCallPart,
+    ToolResultPart,
+    assistant_text_parts,
+    dump_content_parts,
+    is_system_reminder_text,
+    parse_stored_parts,
+    preview_text_from_parts,
+)
+from app.domain.session import SessionSource
+from app.domain.turn import SessionBinding, TurnOptions
 from app.entities.chat_message import ChatMessage
-from app.entities.chat_session import SessionSource
 from app.exceptions.chat import ChatUpstreamError, PersonaNotFoundError
 from app.prompts import COMPACTION_SYSTEM_PROMPT, TITLE_SYSTEM_PROMPT
 from app.repositories.chat_repository import (
     ChatRepository,
     ChatSessionMeta,
     ChatSessionSummaryRow,
+    CompactionPlan,
     StoredHeaderMessage,
     StoredMessageDraft,
 )
 from app.repositories.persona_repository import PersonaRecord, PersonaRepository
-from app.schemas.content import (
-    ContentPart,
-    TextPart,
-    ToolCallPart,
-    ToolResultPart,
-    assistant_text_parts,
-    content_parts_for_model,
-    dump_content_parts,
-    parse_stored_parts,
-    parts_from_trace_message,
-    plain_text_from_parts,
-    preview_text_from_parts,
-)
 from app.token_budget import count_message_tokens
 
 logger = structlog.get_logger(__name__)
@@ -57,14 +61,27 @@ _TITLE_CONTEXT_LIMIT = 3_000
 _COMPACTION_RESERVE_TOKENS = 100
 # Upper bound on the transcript handed to the summarizer in one call.
 _COMPACTION_INPUT_LIMIT = 200_000
+# Keep one oversized tool result from crowding out the rest of the transcript.
+_TOOL_TRANSCRIPT_LIMIT = 4_000
 
-_session_locks: dict[UUID, asyncio.Lock] = {}
+_SESSION_LOCK_CACHE_SIZE = 1_024
+_session_locks: OrderedDict[UUID, asyncio.Lock] = OrderedDict()
 _locks_guard = asyncio.Lock()
 
 
 async def _get_session_lock(session_id: UUID) -> asyncio.Lock:
     async with _locks_guard:
-        return _session_locks.setdefault(session_id, asyncio.Lock())
+        lock = _session_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _session_locks[session_id] = lock
+        _session_locks.move_to_end(session_id)
+        if len(_session_locks) > _SESSION_LOCK_CACHE_SIZE:
+            for key, candidate in list(_session_locks.items()):
+                if key != session_id and not candidate.locked():
+                    del _session_locks[key]
+                    break
+        return lock
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,10 +107,19 @@ class StreamReasoning:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolCallInfo:
+    """A tool invocation in the transport-independent stream contract."""
+
+    id: str
+    name: str
+    args: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class StreamToolCalls:
     """Internal tool-call request marker."""
 
-    calls: tuple[ToolCall, ...]
+    calls: tuple[ToolCallInfo, ...]
     text: str
 
 
@@ -146,13 +172,13 @@ def _fallback_title(message: str) -> str:
 def _has_tool_calls(stored: ChatMessage) -> bool:
     """Return whether a stored assistant message requested tools."""
 
-    return any(isinstance(part, ToolCallPart) for part in parse_stored_parts(stored.contents))
+    return any(part.get("type") == "tool_call" for part in stored.contents)
 
 
 def _message_from_header(header: StoredHeaderMessage) -> BaseMessage:
     """Rebuild the LangChain message for a persona snapshot row."""
 
-    content = content_parts_for_model(header.contents)
+    content = content_parts_for_model(parse_stored_parts(header.contents))
     if header.role == "system":
         return SystemMessage(content=content)
     if header.role == "assistant":
@@ -233,6 +259,61 @@ def _tool_result_draft(event: AgentToolResult) -> StoredMessageDraft:
     )
 
 
+def _transcript_entry(row: ChatMessage) -> str:
+    """Render one stored row for the compaction summarizer, including tool data."""
+
+    segments: list[str] = []
+    for part in parse_stored_parts(row.contents):
+        if isinstance(part, TextPart):
+            if not is_system_reminder_text(part.text):
+                segments.append(part.text)
+        elif isinstance(part, ToolCallPart):
+            segments.append(f"[tool_call {part.name} {json.dumps(part.args, ensure_ascii=False)}]")
+        elif isinstance(part, ToolResultPart):
+            segments.append(
+                f"[tool_result {part.name} error={part.is_error}] "
+                f"{part.content[:_TOOL_TRANSCRIPT_LIMIT]}"
+            )
+    return f"{row.role}: " + "\n".join(segments)
+
+
+def _complete_tool_trace(drafts: list[StoredMessageDraft]) -> list[StoredMessageDraft]:
+    """Add error results for tool calls that never received one."""
+
+    calls: dict[str, str] = {}
+    results: set[str] = set()
+    for draft in drafts:
+        for part in parse_stored_parts(draft.contents):
+            if isinstance(part, ToolCallPart):
+                calls[part.id] = part.name
+            elif isinstance(part, ToolResultPart):
+                results.add(part.tool_call_id)
+
+    missing = [(call_id, name) for call_id, name in calls.items() if call_id not in results]
+    return [
+        *drafts,
+        *(
+            StoredMessageDraft(
+                role="tool",
+                contents=dump_content_parts(
+                    [
+                        ToolResultPart(
+                            tool_call_id=call_id,
+                            name=name,
+                            content=(
+                                "The tool call did not complete because the agent "
+                                "reached its iteration limit."
+                            ),
+                            is_error=True,
+                        )
+                    ]
+                ),
+            )
+            for call_id, name in missing
+        ),
+    ]
+
+
 @dataclass(frozen=True, slots=True)
 class _ChatContext:
     """Persona snapshot to freeze into a brand-new session."""
@@ -263,6 +344,26 @@ class _ChatContext:
         ]
 
 
+@dataclass(frozen=True, slots=True)
+class _CompactionDraft:
+    """Rows to summarize plus the surviving rows and the summary's sequence slot."""
+
+    messages: tuple[ChatMessage, ...]
+    retained: tuple[ChatMessage, ...]
+    sequence: int
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedTurn:
+    """Everything needed to invoke the model and persist the resulting turn."""
+
+    context: _ChatContext
+    header: list[StoredHeaderMessage]
+    messages: list[BaseMessage]
+    existing_title: str | None
+    compaction: CompactionPlan | None
+
+
 class ChatService:
     """Coordinates history loading, model invocation, and persistence."""
 
@@ -285,8 +386,8 @@ class ChatService:
         session_id: UUID,
         contents: list[ContentPart],
         *,
-        source: SessionSource = SessionSource.WEB,
-        external_key: str | None = None,
+        options: TurnOptions,
+        binding: SessionBinding,
         persona_id: UUID | None = None,
     ) -> ChatReply:
         """Generate one complete response and persist the successful exchange.
@@ -296,30 +397,33 @@ class ChatService:
         """
 
         async with await _get_session_lock(session_id):
-            session_meta = await self._repository.get_session_meta(session_id)
-            context = await self._resolve_chat_context(
-                session_meta=session_meta,
-                requested_persona_id=persona_id,
+            turn = await self._prepare_turn(
+                session_id, contents, options=options, persona_id=persona_id
             )
-            header = context.header_messages()
-            history = await self._load_history(session_id)
-            history = await self._compact_if_needed(session_id, source, history, contents)
-            existing_title = session_meta.title if session_meta is not None else None
-            messages = self._build_messages(history, contents, header)
             trace: list[StoredMessageDraft] = []
             if self._agent is None:
-                response = await self._invoke(messages)
+                response = await self._invoke(turn.messages)
             else:
-                result = await self._invoke_agent(messages)
+                result = await self._invoke_agent(turn.messages)
                 response = result.text
                 trace = _trace_drafts(result.trace)
-            if not response:
+            if not response.strip():
+                if trace:
+                    await self._save_partial_turn(
+                        session_id=session_id,
+                        contents=contents,
+                        trace=_complete_tool_trace(trace),
+                        binding=binding,
+                        context=turn.context,
+                        header=turn.header,
+                        title=turn.existing_title,
+                    )
                 raise ChatUpstreamError("The language model returned an empty response.")
 
             user_text = preview_text_from_parts(contents)
             title = await self._resolve_title(
-                source=source,
-                existing_title=existing_title,
+                generate_title=options.generate_title,
+                existing_title=turn.existing_title,
                 user_content=user_text,
                 assistant_content=response,
             )
@@ -330,11 +434,14 @@ class ChatService:
                 assistant_message_id=uuid4(),
                 trace_messages=trace,
                 title=title,
-                source=source,
-                external_key=external_key,
-                persona_id=context.persona_id,
-                header_messages=header,
+                source=binding.source,
+                external_key=binding.external_key,
+                persona_id=turn.context.persona_id,
+                header_messages=turn.header,
+                compaction=turn.compaction,
             )
+            if stored_message is None:
+                raise RuntimeError("A completed turn must store its assistant message.")
             return ChatReply(message=stored_message, title=title)
 
     async def stream_message(
@@ -342,8 +449,8 @@ class ChatService:
         session_id: UUID,
         contents: list[ContentPart],
         *,
-        source: SessionSource = SessionSource.WEB,
-        external_key: str | None = None,
+        options: TurnOptions,
+        binding: SessionBinding,
         persona_id: UUID | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Generate one response as text fragments and persist only on completion.
@@ -353,16 +460,9 @@ class ChatService:
         """
 
         async with await _get_session_lock(session_id):
-            session_meta = await self._repository.get_session_meta(session_id)
-            context = await self._resolve_chat_context(
-                session_meta=session_meta,
-                requested_persona_id=persona_id,
+            turn = await self._prepare_turn(
+                session_id, contents, options=options, persona_id=persona_id
             )
-            header = context.header_messages()
-            history = await self._load_history(session_id)
-            history = await self._compact_if_needed(session_id, source, history, contents)
-            existing_title = session_meta.title if session_meta is not None else None
-            messages = self._build_messages(history, contents, header)
             assistant_message_id = uuid4()
             fragments: list[str] = []
             trace: list[StoredMessageDraft] = []
@@ -370,7 +470,7 @@ class ChatService:
 
             try:
                 if self._agent is None:
-                    async for chunk in self._model.astream(messages):
+                    async for chunk in self._model.astream(turn.messages):
                         reasoning = extract_reasoning_delta(chunk)
                         if reasoning:
                             yield StreamReasoning(delta=reasoning)
@@ -379,14 +479,24 @@ class ChatService:
                             fragments.append(text)
                             yield StreamToken(delta=text)
                 else:
-                    async for event in self._agent.stream(messages):
+                    async for event in self._agent.stream(turn.messages):
                         if isinstance(event, AgentToken):
                             fragments.append(event.delta)
                             yield StreamToken(delta=event.delta)
                         elif isinstance(event, AgentReasoning):
                             yield StreamReasoning(delta=event.delta)
                         elif isinstance(event, AgentToolCalls):
-                            yield StreamToolCalls(calls=event.calls, text=event.text)
+                            yield StreamToolCalls(
+                                calls=tuple(
+                                    ToolCallInfo(
+                                        id=call["id"] or "",
+                                        name=call["name"],
+                                        args=call["args"],
+                                    )
+                                    for call in event.calls
+                                ),
+                                text=event.text,
+                            )
                             trace.append(_tool_call_draft(event.text, event.calls))
                             fragments.clear()
                         elif isinstance(event, AgentToolResult):
@@ -411,13 +521,23 @@ class ChatService:
                 ) from exc
 
             content = "".join(fragments)
-            if not content:
+            if not content.strip():
+                if trace:
+                    await self._save_partial_turn(
+                        session_id=session_id,
+                        contents=contents,
+                        trace=_complete_tool_trace(trace),
+                        binding=binding,
+                        context=turn.context,
+                        header=turn.header,
+                        title=turn.existing_title,
+                    )
                 raise ChatUpstreamError("The language model returned an empty response.")
 
             user_text = preview_text_from_parts(contents)
             title = await self._resolve_title(
-                source=source,
-                existing_title=existing_title,
+                generate_title=options.generate_title,
+                existing_title=turn.existing_title,
                 user_content=user_text,
                 assistant_content=content,
             )
@@ -428,11 +548,14 @@ class ChatService:
                 assistant_message_id=assistant_message_id,
                 trace_messages=trace,
                 title=title,
-                source=source,
-                external_key=external_key,
-                persona_id=context.persona_id,
-                header_messages=header,
+                source=binding.source,
+                external_key=binding.external_key,
+                persona_id=turn.context.persona_id,
+                header_messages=turn.header,
+                compaction=turn.compaction,
             )
+            if stored_message is None:
+                raise RuntimeError("A completed turn must store its assistant message.")
             yield StreamDone(
                 session_id=session_id,
                 message_id=stored_message.id,
@@ -440,41 +563,60 @@ class ChatService:
                 created_at=stored_message.created_at,
             )
 
-    async def _load_history(self, session_id: UUID) -> list[ChatMessage]:
-        """Return the full active history that will be replayed to the model."""
+    async def _save_partial_turn(
+        self,
+        *,
+        session_id: UUID,
+        contents: Sequence[ContentPart],
+        trace: list[StoredMessageDraft],
+        binding: SessionBinding,
+        context: _ChatContext,
+        header: Sequence[StoredHeaderMessage],
+        title: str | None,
+    ) -> None:
+        """Persist a turn whose agent stopped before producing a final answer."""
 
-        return await self._repository.get_all_messages(session_id)
+        try:
+            await self._repository.save_exchange(
+                session_id=session_id,
+                user_contents=dump_content_parts(contents),
+                assistant_contents=None,
+                assistant_message_id=None,
+                trace_messages=trace,
+                title=title,
+                source=binding.source,
+                external_key=binding.external_key,
+                persona_id=context.persona_id,
+                header_messages=header,
+            )
+        except Exception:
+            logger.exception("chat_partial_turn_save_failed", session_id=str(session_id))
 
-    def _context_budget(self, source: SessionSource) -> int:
-        """Return the token budget for one channel."""
+    def _context_budget(self, channel_cap: int) -> int:
+        """Clamp a channel's token cap against the configured model context."""
 
-        budget = (
-            self._settings.chat_context_max_tokens_web
-            if source is SessionSource.WEB
-            else self._settings.chat_context_max_tokens
-        )
         model_limit = self._settings.chat_model_context_tokens
         if model_limit is None:
-            return budget
+            return channel_cap
         reserve = self._settings.chat_compaction_keep_messages * _COMPACTION_RESERVE_TOKENS
-        return max(1, min(budget, model_limit - reserve))
+        return max(1, min(channel_cap, model_limit - reserve))
 
-    async def _compact_if_needed(
+    async def _plan_compaction(
         self,
         session_id: UUID,
-        source: SessionSource,
+        budget_tokens: int,
         history: list[ChatMessage],
         contents: Sequence[ContentPart],
-    ) -> list[ChatMessage]:
-        """Summarize the oldest active messages when the next turn would overflow."""
+    ) -> _CompactionDraft | None:
+        """Plan the summary row for an over-budget turn without writing it."""
 
         if not history:
-            return history
-        budget = self._context_budget(source)
+            return None
+        budget = self._context_budget(budget_tokens)
         pending = count_message_tokens("user", dump_content_parts(contents))
-        used = sum(count_message_tokens(row.role, row.contents) for row in history) + pending
+        used = sum(row.token_count for row in history) + pending
         if used <= budget:
-            return history
+            return None
 
         # The persona header is the session's identity: never summarize it away.
         candidates = [row for row in history if row.kind != "persona"]
@@ -487,51 +629,114 @@ class ChatService:
                 used_tokens=used,
                 budget=budget,
             )
-            return history
+            return None
 
         to_summarize = candidates[:-keep]
-        retained = [row for row in history if row not in to_summarize]
-        summary_text = await self._summarize(to_summarize)
-        if summary_text is None:
-            return history
+        if len(to_summarize) == 1 and to_summarize[0].kind == "summary":
+            logger.info(
+                "chat_compaction_skipped",
+                session_id=str(session_id),
+                reason="no_progress",
+                used_tokens=used,
+                budget=budget,
+            )
+            return None
+
+        summarized_ids = {row.id for row in to_summarize}
+        retained = tuple(row for row in history if row.id not in summarized_ids)
 
         # Anchor the summary before the oldest non-persona row that survives, so the
         # persona header stays the model's first messages.
-        surviving_dialogue = [
-            row.sequence for row in retained if row.kind != "persona"
-        ]
+        surviving_dialogue = [row.sequence for row in retained if row.kind != "persona"]
         if surviving_dialogue:
             anchor = min(surviving_dialogue) - 1
         else:
             # Nothing but the persona header survives: place the summary after it.
             anchor = max((row.sequence for row in retained), default=0) + 1
         sequence = await self._repository.next_sequence_near(
-            session_id, anchor, releasing_ids=[row.id for row in to_summarize]
+            session_id, anchor, releasing_ids=list(summarized_ids)
         )
-        await self._repository.compact_session(
-            session_id,
-            summarized_message_ids=[row.id for row in to_summarize],
-            summary_contents=dump_content_parts(
-                [TextPart(text=f"<conversation_summary>{summary_text}</conversation_summary>")]
-            ),
+        return _CompactionDraft(
+            messages=tuple(to_summarize),
+            retained=retained,
             sequence=sequence,
         )
-        logger.info(
-            "chat_compacted",
-            session_id=str(session_id),
-            summarized_count=len(to_summarize),
-            used_tokens=used,
-            budget=budget,
+
+    async def _prepare_turn(
+        self,
+        session_id: UUID,
+        contents: Sequence[ContentPart],
+        *,
+        options: TurnOptions,
+        persona_id: UUID | None,
+    ) -> _PreparedTurn:
+        """Load history, release the read transaction, and assemble the model input."""
+
+        session_meta = await self._repository.get_session_meta(session_id)
+        context = await self._resolve_chat_context(
+            session_meta=session_meta,
+            requested_persona_id=persona_id,
         )
-        return await self._load_history(session_id)
+        header = context.header_messages()
+        history = await self._repository.get_all_messages(session_id)
+        draft = await self._plan_compaction(session_id, options.budget_tokens, history, contents)
+        await self._repository.end_read_transaction()
+        existing_title = session_meta.title if session_meta is not None else None
+
+        if draft is None:
+            return _PreparedTurn(
+                context=context,
+                header=header,
+                messages=self._build_messages(history, contents, header),
+                existing_title=existing_title,
+                compaction=None,
+            )
+
+        summary_text = await self._summarize(draft.messages)
+        if summary_text is None:
+            return _PreparedTurn(
+                context=context,
+                header=header,
+                messages=self._build_messages(history, contents, header),
+                existing_title=existing_title,
+                compaction=None,
+            )
+
+        summary_contents = dump_content_parts(
+            [TextPart(text=f"<conversation_summary>{summary_text}</conversation_summary>")]
+        )
+        summary_row = ChatMessage(
+            session_id=session_id,
+            role="system",
+            kind="summary",
+            contents=summary_contents,
+            sequence=draft.sequence,
+            token_count=count_message_tokens("system", summary_contents),
+            created_at=datetime.now(UTC),
+        )
+        effective_history = sorted([*draft.retained, summary_row], key=lambda row: row.sequence)
+        plan = CompactionPlan(
+            summary_contents=summary_contents,
+            summarized_message_ids=tuple(row.id for row in draft.messages),
+            sequence=draft.sequence,
+        )
+        logger.info(
+            "chat_compaction_planned",
+            session_id=str(session_id),
+            summarized_count=len(draft.messages),
+        )
+        return _PreparedTurn(
+            context=context,
+            header=header,
+            messages=self._build_messages(effective_history, contents, header),
+            existing_title=existing_title,
+            compaction=plan,
+        )
 
     async def _summarize(self, messages: Sequence[ChatMessage]) -> str | None:
         """Ask the model for one compact transcript summary."""
 
-        transcript = "\n\n".join(
-            f"{row.role}: {plain_text_from_parts(row.contents)}"
-            for row in messages
-        ).strip()
+        transcript = "\n\n".join(_transcript_entry(row) for row in messages).strip()
         if not transcript:
             return None
         try:
@@ -581,7 +786,11 @@ class ChatService:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("chat_upstream_failed", error_type=type(exc).__name__)
+            logger.warning(
+                "chat_upstream_failed",
+                error_type=type(exc).__name__,
+                error=str(exc)[:1_000],
+            )
             raise ChatUpstreamError("The language model could not complete the response.") from exc
         return response.text
 
@@ -594,24 +803,26 @@ class ChatService:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("chat_agent_failed", error_type=type(exc).__name__)
+            logger.warning(
+                "chat_agent_failed",
+                error_type=type(exc).__name__,
+                error=str(exc)[:1_000],
+            )
             raise ChatUpstreamError("The language model could not complete the response.") from exc
 
     async def _resolve_title(
         self,
         *,
-        source: SessionSource,
+        generate_title: bool,
         existing_title: str | None,
         user_content: str,
         assistant_content: str,
     ) -> str | None:
-        """Keep existing titles; generate one only for web sessions."""
+        """Keep existing titles and generate one when the caller asks for it."""
 
         if existing_title is not None:
             return existing_title
-        # Every non-web channel (QQ, future integrations) stays untitled so no
-        # platform-specific identity has to flow into the title generation path.
-        if source is not SessionSource.WEB:
+        if not generate_title:
             return None
         return await self._generate_title(user_content, assistant_content)
 
@@ -660,7 +871,7 @@ class ChatService:
     def _build_messages(
         self,
         history: list[ChatMessage],
-        contents: list[ContentPart],
+        contents: Sequence[ContentPart],
         header: Sequence[StoredHeaderMessage] = (),
     ) -> list[BaseMessage]:
         """Rebuild the model request from persisted or about-to-be-persisted rows.

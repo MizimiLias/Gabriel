@@ -24,7 +24,7 @@ async def test_readiness_returns_503_when_database_query_fails() -> None:
     try:
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.get("/health/ready")
+            response = await client.get("/api/health/ready")
     finally:
         app.dependency_overrides.clear()
 

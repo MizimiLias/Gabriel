@@ -11,8 +11,17 @@ from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 
 from app.agents.runtime import AgentEvent, AgentResult
 from app.configs.settings import Settings
+from app.domain.content import (
+    ContentPart,
+    TextPart,
+    is_system_reminder_text,
+    parse_stored_parts,
+    plain_text_from_parts,
+    preview_text_from_parts,
+)
+from app.domain.session import SessionSource
+from app.domain.turn import SessionBinding, TurnOptions
 from app.entities.chat_message import ChatMessage, MessageKind
-from app.entities.chat_session import SessionSource
 from app.exceptions.chat import (
     ChatSessionNotFoundError,
     PersonaConflictError,
@@ -23,6 +32,7 @@ from app.prompts import TITLE_SYSTEM_PROMPT
 from app.repositories.chat_repository import (
     ChatSessionMeta,
     ChatSessionSummaryRow,
+    CompactionPlan,
     StoredHeaderMessage,
     StoredMessageDraft,
 )
@@ -33,14 +43,10 @@ from app.repositories.persona_repository import (
     PersonaRecord,
     PersonaSummaryRow,
 )
-from app.schemas.content import (
-    ContentPart,
-    TextPart,
-    is_system_reminder_text,
-    parse_content_parts,
-    plain_text_from_parts,
-    preview_text_from_parts,
-)
+from app.services.chat_service import ChatReply, ChatService, StreamEvent
+from app.token_budget import count_message_tokens
+
+CHANNEL_TURN_OPTIONS = TurnOptions(budget_tokens=200_000, generate_title=False)
 
 
 def text_parts(text: str) -> list[ContentPart]:
@@ -54,13 +60,13 @@ def visible_message_text(message: BaseMessage) -> str:
 
     if isinstance(message.content, str):
         return message.content
-    return plain_text_from_parts(message.content)
+    return plain_text_from_parts(parse_stored_parts(message.content))
 
 
 def reminder_text_from_parts(parts: Sequence[ContentPart | dict[str, Any]]) -> str:
     """Return the injected runtime reminder from a content-part list."""
 
-    for part in parse_content_parts(list(parts)):
+    for part in parse_stored_parts(list(parts)):
         if isinstance(part, TextPart) and is_system_reminder_text(part.text):
             return part.text
     raise AssertionError("system reminder part not found")
@@ -169,40 +175,42 @@ class FakeChatRepository:
         self.saved_exchanges: list[tuple[UUID, list[dict[str, Any]], list[dict[str, Any]]]] = []
         self.saved_traces: list[list[StoredMessageDraft]] = []
 
+    async def end_read_transaction(self) -> None:
+        """The fake has no transaction to release."""
+
+    def _active_messages(self, session_id: UUID) -> list[ChatMessage]:
+        return [row for row in self.messages.get(session_id, []) if row.deleted_at is None]
+
     async def get_recent_messages(self, session_id: UUID, limit: int) -> list[ChatMessage]:
-        return self.messages.get(session_id, [])[-limit:]
+        return self._active_messages(session_id)[-limit:]
 
     async def get_all_messages(self, session_id: UUID) -> list[ChatMessage]:
-        return list(self.messages.get(session_id, []))
+        return self._active_messages(session_id)
 
     async def get_history(
         self, session_id: UUID, limit: int
     ) -> tuple[str | None, list[ChatMessage]]:
         if session_id not in self.messages:
             raise ChatSessionNotFoundError("The requested chat session does not exist.")
-        return self.titles.get(session_id), self.messages[session_id][-limit:]
-
-    async def get_session_title(self, session_id: UUID) -> str | None:
-        return self.titles.get(session_id)
+        return self.titles.get(session_id), self._active_messages(session_id)[-limit:]
 
     async def get_session_meta(self, session_id: UUID) -> ChatSessionMeta | None:
         if session_id not in self.messages:
             return None
         return ChatSessionMeta(
             title=self.titles.get(session_id),
-            source=self.sources.get(session_id, SessionSource.WEB),
             persona_id=self.persona_ids.get(session_id),
         )
-
-    async def session_exists(self, session_id: UUID) -> bool:
-        return session_id in self.messages
 
     async def list_sessions(
         self, source: SessionSource = SessionSource.WEB
     ) -> list[ChatSessionSummaryRow]:
         rows: list[ChatSessionSummaryRow] = []
-        for session_id, messages in self.messages.items():
+        for session_id in self.messages:
             if self.sources.get(session_id, SessionSource.WEB) != source:
+                continue
+            messages = self._active_messages(session_id)
+            if not messages:
                 continue
             last_message = messages[-1]
             persona_id = self.persona_ids.get(session_id)
@@ -214,7 +222,9 @@ class FakeChatRepository:
                     created_at=messages[0].created_at,
                     updated_at=last_message.created_at,
                     message_count=len(messages),
-                    last_message_preview=preview_text_from_parts(last_message.contents)[:160],
+                    last_message_preview=preview_text_from_parts(
+                        parse_stored_parts(last_message.contents)
+                    )[:160],
                     persona_id=persona_id,
                     persona_name=(
                         self.persona_names.get(persona_id) if persona_id is not None else None
@@ -228,15 +238,16 @@ class FakeChatRepository:
         *,
         session_id: UUID,
         user_contents: list[dict[str, Any]],
-        assistant_contents: list[dict[str, Any]],
-        assistant_message_id: UUID,
+        assistant_contents: list[dict[str, Any]] | None,
+        assistant_message_id: UUID | None,
         trace_messages: Sequence[StoredMessageDraft] = (),
         header_messages: Sequence[StoredHeaderMessage] = (),
         title: str | None = None,
         source: SessionSource = SessionSource.WEB,
         external_key: str | None = None,
         persona_id: UUID | None = None,
-    ) -> ChatMessage:
+        compaction: CompactionPlan | None = None,
+    ) -> ChatMessage | None:
         now = datetime.now(UTC)
         created = session_id not in self.messages
         existing = self.messages.setdefault(session_id, [])
@@ -248,6 +259,7 @@ class FakeChatRepository:
                 role=header.role,
                 kind=MessageKind.PERSONA.value,
                 contents=header.contents,
+                token_count=count_message_tokens(header.role, header.contents),
                 sequence=next_sequence + offset,
                 created_at=now,
             )
@@ -260,6 +272,7 @@ class FakeChatRepository:
             role="user",
             kind=MessageKind.DIALOGUE.value,
             contents=user_contents,
+            token_count=count_message_tokens("user", user_contents),
             sequence=next_sequence,
             created_at=now,
         )
@@ -272,28 +285,60 @@ class FakeChatRepository:
                 role=draft.role,
                 kind=MessageKind.DIALOGUE.value,
                 contents=draft.contents,
+                token_count=count_message_tokens(draft.role, draft.contents),
                 sequence=next_sequence + offset,
                 created_at=now,
             )
             for offset, draft in enumerate(trace_messages)
         ]
-        assistant_message = ChatMessage(
-            id=assistant_message_id,
-            session_id=session_id,
-            role="assistant",
-            kind=MessageKind.DIALOGUE.value,
-            contents=assistant_contents,
-            sequence=next_sequence + len(trace_messages),
-            created_at=now,
+        assistant_message = (
+            ChatMessage(
+                id=assistant_message_id,
+                session_id=session_id,
+                role="assistant",
+                kind=MessageKind.DIALOGUE.value,
+                contents=assistant_contents,
+                token_count=count_message_tokens("assistant", assistant_contents),
+                sequence=next_sequence + len(trace_messages),
+                created_at=now,
+            )
+            if assistant_contents is not None and assistant_message_id is not None
+            else None
         )
+        summary_row = (
+            ChatMessage(
+                id=uuid4(),
+                session_id=session_id,
+                role="system",
+                kind=MessageKind.SUMMARY.value,
+                contents=compaction.summary_contents,
+                token_count=count_message_tokens("system", compaction.summary_contents),
+                sequence=compaction.sequence,
+                created_at=now,
+            )
+            if compaction is not None
+            else None
+        )
+        if compaction is not None:
+            summarized = set(compaction.summarized_message_ids)
+            for row in existing:
+                if row.id in summarized:
+                    row.deleted_at = now
         self.messages.setdefault(session_id, []).extend(
-            [*(header_rows if created else []), user_message, *trace_rows, assistant_message]
+            [
+                *(header_rows if created else []),
+                *([summary_row] if summary_row is not None else []),
+                user_message,
+                *trace_rows,
+                *([assistant_message] if assistant_message is not None else []),
+            ]
         )
+        self.messages[session_id].sort(key=lambda row: row.sequence or 0)
         self.titles.setdefault(session_id, title)
         self.sources.setdefault(session_id, source)
         self.external_keys.setdefault(session_id, external_key)
         self.persona_ids.setdefault(session_id, persona_id)
-        self.saved_exchanges.append((session_id, user_contents, assistant_contents))
+        self.saved_exchanges.append((session_id, user_contents, assistant_contents or []))
         self.saved_traces.append(trace_messages)
         return assistant_message
 
@@ -303,33 +348,6 @@ class FakeChatRepository:
         self.titles[session_id] = title
         rows = await self.list_sessions(self.sources.get(session_id, SessionSource.WEB))
         return next(row for row in rows if row.session_id == session_id)
-
-    async def compact_session(
-        self,
-        session_id: UUID,
-        *,
-        summarized_message_ids: Sequence[UUID],
-        summary_contents: list[dict[str, Any]],
-        sequence: int,
-    ) -> ChatMessage:
-        now = datetime.now(UTC)
-        summary = ChatMessage(
-            id=uuid4(),
-            session_id=session_id,
-            role="system",
-            kind=MessageKind.SUMMARY.value,
-            contents=summary_contents,
-            sequence=sequence,
-            created_at=now,
-        )
-        summarized = set(summarized_message_ids)
-        rows = self.messages.setdefault(session_id, [])
-        for row in rows:
-            if row.id in summarized:
-                row.deleted_at = now
-        rows.append(summary)
-        rows.sort(key=lambda row: row.sequence or 0)
-        return summary
 
     async def next_sequence_near(
         self,
@@ -344,9 +362,7 @@ class FakeChatRepository:
         occupied = {
             row.sequence
             for row in self.messages.get(session_id, [])
-            if row.sequence is not None
-            and row.deleted_at is None
-            and row.id not in releasing
+            if row.sequence is not None and row.deleted_at is None and row.id not in releasing
         }
         candidate = sequence
         while candidate in occupied:
@@ -488,3 +504,56 @@ class FakePersonaRepository:
         if persona_id not in self.personas:
             raise PersonaNotFoundError("The requested persona does not exist.")
         del self.personas[persona_id]
+
+
+class ChatServiceAdapter:
+    """Adapt the channel-neutral service API to the old test call shape."""
+
+    def __init__(self, service: ChatService, settings: Settings) -> None:
+        self._service = service
+        self._settings = settings
+
+    def _options(self, source: SessionSource) -> TurnOptions:
+        cap = (
+            self._settings.chat_context_max_tokens_web
+            if source is SessionSource.WEB
+            else self._settings.chat_context_max_tokens
+        )
+        return TurnOptions(budget_tokens=cap, generate_title=source is SessionSource.WEB)
+
+    async def send_message(
+        self,
+        session_id: UUID,
+        contents: list[ContentPart],
+        *,
+        source: SessionSource = SessionSource.WEB,
+        external_key: str | None = None,
+        persona_id: UUID | None = None,
+    ) -> ChatReply:
+        return await self._service.send_message(
+            session_id,
+            contents,
+            options=self._options(source),
+            binding=SessionBinding(source=source, external_key=external_key),
+            persona_id=persona_id,
+        )
+
+    def stream_message(
+        self,
+        session_id: UUID,
+        contents: list[ContentPart],
+        *,
+        source: SessionSource = SessionSource.WEB,
+        external_key: str | None = None,
+        persona_id: UUID | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        return self._service.stream_message(
+            session_id,
+            contents,
+            options=self._options(source),
+            binding=SessionBinding(source=source, external_key=external_key),
+            persona_id=persona_id,
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._service, name)

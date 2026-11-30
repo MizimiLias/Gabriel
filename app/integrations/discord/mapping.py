@@ -7,8 +7,8 @@ without the SDK's runtime objects.
 import re
 from collections.abc import Iterable
 
-from app.entities.chat_session import SessionSource
-from app.integrations.channel import ChannelInboundMessage, ReplyFunction
+from app.domain.session import SessionSource
+from app.integrations.channel import ChannelInboundMessage, ReplyFunction, image_urls
 
 _MENTION_PATTERN = r"<@!?{bot_user_id}>"
 
@@ -17,23 +17,6 @@ def strip_bot_mention(content: str, bot_user_id: int) -> str:
     """Remove this bot's user mention and surrounding whitespace."""
 
     return re.sub(_MENTION_PATTERN.format(bot_user_id=bot_user_id), "", content).strip()
-
-
-def image_urls(attachments: Iterable[object]) -> tuple[str, ...]:
-    """Extract accessible image URLs from Discord attachments."""
-
-    urls: list[str] = []
-    for attachment in attachments:
-        content_type = getattr(attachment, "content_type", None)
-        url = getattr(attachment, "url", None)
-        if (
-            isinstance(content_type, str)
-            and content_type.startswith("image/")
-            and isinstance(url, str)
-            and url.strip()
-        ):
-            urls.append(url.strip())
-    return tuple(urls)
 
 
 def classify_source(
@@ -75,9 +58,4 @@ def to_channel_message(
     )
 
 
-__all__ = [
-    "classify_source",
-    "image_urls",
-    "strip_bot_mention",
-    "to_channel_message",
-]
+__all__ = ["classify_source", "strip_bot_mention", "to_channel_message"]

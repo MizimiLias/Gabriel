@@ -4,12 +4,7 @@ from typing import cast
 
 import pytest
 
-from app.exceptions.chat import PersonaConflictError, PersonaNotFoundError, PersonaValidationError
-from app.personas import (
-    MAX_PERSONA_MESSAGE_LENGTH,
-    MAX_PERSONA_MESSAGES,
-    MAX_PERSONA_SYSTEM_PROMPT_LENGTH,
-)
+from app.exceptions.chat import PersonaConflictError, PersonaNotFoundError
 from app.repositories.persona_repository import (
     PersonaMessageDraft,
     PersonaMessageMutation,
@@ -140,48 +135,3 @@ async def test_delete_and_missing_persona_errors() -> None:
         )
     with pytest.raises(PersonaNotFoundError):
         await service.delete(created.persona_id)
-
-
-async def test_validation_rejects_oversized_inputs() -> None:
-    service = build_service(FakePersonaRepository())
-
-    with pytest.raises(PersonaValidationError):
-        await service.create(name="   ", description=None, system_prompt="x", messages=[])
-    with pytest.raises(PersonaValidationError):
-        await service.create(name="x" * 81, description=None, system_prompt="x", messages=[])
-    with pytest.raises(PersonaValidationError):
-        await service.create(
-            name="Ada",
-            description=None,
-            system_prompt="x" * (MAX_PERSONA_SYSTEM_PROMPT_LENGTH + 1),
-            messages=[],
-        )
-    with pytest.raises(PersonaValidationError):
-        await service.create(
-            name="Ada",
-            description=None,
-            system_prompt="You are Ada.",
-            messages=[
-                PersonaMessageDraft(role="user", content="x")
-                for _ in range(MAX_PERSONA_MESSAGES + 1)
-            ],
-        )
-    with pytest.raises(PersonaValidationError):
-        await service.create(
-            name="Ada",
-            description=None,
-            system_prompt="You are Ada.",
-            messages=[
-                PersonaMessageDraft(role="user", content="x" * (MAX_PERSONA_MESSAGE_LENGTH + 1))
-            ],
-        )
-    with pytest.raises(PersonaValidationError):
-        await service.create(
-            name="Ada",
-            description=None,
-            system_prompt="You are Ada.",
-            messages=[
-                PersonaMessageDraft(role="user", content="x" * MAX_PERSONA_MESSAGE_LENGTH)
-                for _ in range(5)
-            ],
-        )

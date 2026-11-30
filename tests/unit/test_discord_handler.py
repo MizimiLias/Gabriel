@@ -4,12 +4,13 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
-from app.entities.chat_session import SessionSource
+from app.domain.content import parse_stored_parts, plain_text_from_parts
+from app.domain.session import SessionSource
 from app.integrations.channel import ChannelInboundMessage
 from app.integrations.discord.handler import DiscordMessageHandler, resolve_discord_session
-from app.schemas.content import plain_text_from_parts
 from app.services.chat_service import ChatService
 from tests.support import (
+    CHANNEL_TURN_OPTIONS,
     FakeChatModel,
     FakeChatRepository,
     make_settings,
@@ -91,6 +92,7 @@ def _handler(
         app_timezone="Asia/Shanghai",
         service_scope=service_scope,
         event_store_scope=store_scope,
+        turn_options=CHANNEL_TURN_OPTIONS,
     )
 
 
@@ -151,7 +153,7 @@ async def test_guild_message_puts_sender_in_reminder() -> None:
     )
 
     stored_parts = repository.saved_exchanges[0][1]
-    assert plain_text_from_parts(stored_parts) == "hello"
+    assert plain_text_from_parts(parse_stored_parts(stored_parts)) == "hello"
     reminder = reminder_text_from_parts(stored_parts)
     assert "Sender: Alice (id: 123456789)" in reminder
 

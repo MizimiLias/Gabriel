@@ -10,14 +10,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
 
-def _missing_credentials(
-    candidates: Iterable[tuple[str, object]], *, strip_strings: bool = True
-) -> list[str]:
-    """Return the names of credential fields that were not supplied.
-
-    ``strip_strings`` preserves the historical RAG behaviour, where a blank
-    plain-string value was still considered configured.
-    """
+def _missing_credentials(candidates: Iterable[tuple[str, object]]) -> list[str]:
+    """Return the names of credential fields that were not supplied."""
 
     missing: list[str] = []
     for name, value in candidates:
@@ -26,7 +20,7 @@ def _missing_credentials(
         elif isinstance(value, SecretStr):
             if not value.get_secret_value().strip():
                 missing.append(name)
-        elif isinstance(value, str) and strip_strings and not value.strip():
+        elif isinstance(value, str) and not value.strip():
             missing.append(name)
     return missing
 
@@ -75,17 +69,14 @@ class Settings(BaseSettings):
     qq_bot_enabled: bool = False
     qq_bot_app_id: str | None = None
     qq_bot_app_secret: SecretStr | None = None
-    qq_mcp_enabled: bool = True
 
     dingtalk_bot_enabled: bool = False
     dingtalk_bot_client_id: str | None = None
     dingtalk_bot_client_secret: SecretStr | None = None
-    dingtalk_mcp_enabled: bool = True
 
     discord_bot_enabled: bool = False
     discord_bot_token: SecretStr | None = None
     discord_bot_proxy: str | None = None
-    discord_mcp_enabled: bool = True
 
     embedding_base_url: str | None = None
     embedding_api_key: SecretStr | None = None
@@ -128,7 +119,6 @@ class Settings(BaseSettings):
                     ("EMBEDDING_API_KEY", self.embedding_api_key),
                     ("EMBEDDING_MODEL", self.embedding_model),
                 ),
-                strip_strings=False,
             )
             if missing_embeddings:
                 raise ValueError(f"RAG_ENABLED=true requires: {', '.join(missing_embeddings)}")

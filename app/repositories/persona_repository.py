@@ -247,10 +247,7 @@ class PersonaRepository:
             persona.system_prompt = system_prompt
             persona.updated_at = now
             await self._session.commit()
-        except PersonaValidationError:
-            await self._session.rollback()
-            raise
-        except PersonaNotFoundError:
+        except PersonaValidationError, PersonaNotFoundError:
             await self._session.rollback()
             raise
         except IntegrityError as exc:
@@ -278,9 +275,7 @@ class PersonaRepository:
 
 
 def _raise_conflict(exc: IntegrityError) -> None:
-    detail = str(exc.orig)
-    constraint = getattr(exc.orig, "constraint_name", None)
-    if constraint == "uq_personas_name" or "uq_personas_name" in detail:
+    if getattr(exc.orig, "constraint_name", None) == "uq_personas_name":
         raise PersonaConflictError("A persona with this name already exists.") from exc
     raise exc
 

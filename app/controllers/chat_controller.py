@@ -10,8 +10,10 @@ from fastapi import APIRouter, Depends, Path, Query, Request, Response, status
 from sse_starlette import EventSourceResponse, ServerSentEvent
 
 from app.configs.dependencies import get_app_timezone, get_chat_service, get_request_id
+from app.configs.settings import get_settings
+from app.domain.session import SessionSource
+from app.domain.turn import SessionBinding, TurnOptions
 from app.entities.chat_message import ChatMessage, MessageRole
-from app.entities.chat_session import SessionSource
 from app.exceptions.chat import ChatUpstreamError, PersonaNotFoundError
 from app.reminders import append_runtime_reminder
 from app.repositories.chat_repository import ChatSessionSummaryRow
@@ -78,7 +80,17 @@ async def send_message(
     """Generate one complete assistant response."""
 
     contents = append_runtime_reminder(payload.contents, app_timezone)
-    reply = await service.send_message(payload.session_id, contents, persona_id=payload.persona_id)
+    settings = get_settings()
+    reply = await service.send_message(
+        payload.session_id,
+        contents,
+        options=TurnOptions(
+            budget_tokens=settings.chat_context_max_tokens_web,
+            generate_title=True,
+        ),
+        binding=SessionBinding(source=SessionSource.WEB),
+        persona_id=payload.persona_id,
+    )
     return ChatResponse(
         session_id=payload.session_id,
         title=reply.title,
@@ -97,11 +109,21 @@ async def stream_message(
 
     request_id = get_request_id(request)
     contents = append_runtime_reminder(payload.contents, app_timezone)
+    settings = get_settings()
+    options = TurnOptions(
+        budget_tokens=settings.chat_context_max_tokens_web,
+        generate_title=True,
+    )
+    binding = SessionBinding(source=SessionSource.WEB)
 
     async def events() -> AsyncIterator[ServerSentEvent]:
         try:
             async for event in service.stream_message(
-                payload.session_id, contents, persona_id=payload.persona_id
+                payload.session_id,
+                contents,
+                options=options,
+                binding=binding,
+                persona_id=payload.persona_id,
             ):
                 if isinstance(event, StreamStart):
                     start = StreamStartEvent(
@@ -122,9 +144,9 @@ async def stream_message(
                 elif isinstance(event, StreamToolCalls):
                     for call in event.calls:
                         tool_call_event = StreamToolCallEvent(
-                            tool_call_id=call["id"] or "",
-                            name=call["name"],
-                            args=call["args"],
+                            tool_call_id=call.id,
+                            name=call.name,
+                            args=call.args,
                             text=event.text or None,
                         )
                         yield ServerSentEvent(

@@ -12,6 +12,7 @@ from sqlalchemy import (
     ForeignKey,
     Identity,
     Index,
+    Integer,
     String,
     text,
 )
@@ -54,6 +55,7 @@ class ChatMessage(Base):
             "jsonb_typeof(contents) = 'array' AND jsonb_array_length(contents) > 0",
             name="contents_array",
         ),
+        CheckConstraint("token_count >= 0", name="token_count_non_negative"),
         Index("ix_chat_messages_session_sequence", "session_id", "sequence"),
         Index(
             "ix_chat_messages_active",
@@ -77,6 +79,7 @@ class ChatMessage(Base):
     )
 
     contents: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
+    token_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
